@@ -1,0 +1,20 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index e3579f1..b2a4c31 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -363,6 +363,14 @@ arm_init(
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+ 	sweet_early_mark(2, "PE_init_platform done");
++
++	/*
++	 * v2m15 GPU contract probe: consume only the boot-arg marker.  This is
++	 * deliberately before any GPU driver path and performs no MMIO access,
++	 * clock/GMU operation, CP/SQE submission or SMMU programming.
++	 */
++	char sweet_gpu_probe[16] = { 0 };
++	if (PE_parse_boot_argn("gpu_probe", sweet_gpu_probe, sizeof(sweet_gpu_probe))) {
++		sweet_early_mark(2, "GPUSTUB readonly probe accepted; MMIO=none");
++	}
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
