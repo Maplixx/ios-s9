@@ -2,7 +2,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
 index e3579f1..b2a4c31 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -363,6 +363,14 @@ arm_init(
+@@ -363,5 +363,15 @@ arm_init(
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
  	sweet_early_mark(2, "PE_init_platform done");
 +
