@@ -1,0 +1,19 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6875c7d..5b3e9a1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -102,8 +102,13 @@
+  * Galaxy S9: the framebuffer's own threads (the present work loop: cache
+  * cleans, flips; the vsync timer) run at kernel priority, which the fast-core
+  * scheduling puts on the A75s CoreAnimation renders on: an A55 does them.
++ *
++ * v2m20 diagnostic: do not force a migration here. The previous image
++ * requested CPU 3 but reported CPU 0, and the display stopped around the
++ * first Vsync message. Passing -1 to sweet_bind_current_thread() leaves the
++ * thread on the scheduler-selected CPU while preserving the marker.
+  */
+-#define S9_FB_THREAD_CPU        3
++#define S9_FB_THREAD_CPU        -1
+ 
+ /*
+  * Galaxy S9: the S6E3HA8 is a command-mode panel. ABL leaves the pingpong
