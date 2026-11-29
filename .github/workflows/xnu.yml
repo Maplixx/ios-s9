@@ -29,9 +29,9 @@ env:
 
 jobs:
   build:
-    # macos-14-large is the supported Intel runner for this repository. Its Xcode/iig
-    # toolchain matches the xnu-8796 IORPC ABI.
-    runs-on: macos-14-large
+    # macos-15 is the current standard macOS runner; verify its Xcode/iig
+    # toolchain before compiling the xnu-8796 sources.
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
