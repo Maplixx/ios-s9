@@ -31,7 +31,7 @@ jobs:
   build:
     # macos-15 is the current standard macOS runner; verify its Xcode/iig
     # toolchain before compiling the xnu-8796 sources.
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
