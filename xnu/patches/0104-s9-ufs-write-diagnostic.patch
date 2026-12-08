@@ -1,0 +1,30 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -744,6 +744,7 @@
+ 	uint64_t flushed = 0, seq = 0;
+ 	void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 
++	printf("SWEET LOG DIAG: start writable %d blocks %llu secs %u\n", su.writable, (unsigned long long)su.nblocks, sweet_log_secs);
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
+ 	for (;;) {
+@@ -764,6 +765,7 @@
+ 			    (uint64_t)(BOUNCE_SIZE / UFS_BLOCK));
+ 			memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, n * UFS_BLOCK);
+ 			error = ufs_write_blocks(base + 1 + blk, n);
++			printf("SWEET LOG DIAG: ring lba 0x%llx blocks %u err %d\n", base + 1 + blk, n, error);
+ 			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
+ 		}
+ 		if (!error) {
+@@ -774,9 +776,11 @@
+ 			bzero(bounce, UFS_BLOCK);
+ 			memcpy(bounce, &h, sizeof(h));
+ 			error = ufs_write_blocks(base, 1);
++			printf("SWEET LOG DIAG: header lba 0x%llx err %d\n", base, error);
+ 		}
+ 		if (!error) {
+ 			error = ufs_sync_cache();
++			printf("SWEET LOG DIAG: sync err %d\n", error);
+ 		}
+ 		lck_mtx_unlock(&sweet_ufs_lock);
+ 		if (error) {
