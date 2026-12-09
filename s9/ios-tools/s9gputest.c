@@ -113,6 +113,12 @@ build_2d_ib(uint32_t *ib, uint64_t marker_va, uint32_t marker_val,
 		PUSH((uint32_t)(marker_va >> 32));
 		PUSH(marker_val);
 	}
+	P7(0x3du, 3u);
+	PUSH((uint32_t)(dst_va + 0x100u));
+	PUSH((uint32_t)((dst_va + 0x100u) >> 32));
+	PUSH(0xCAFE4000u);
+	P7(0x63u, 1u);
+	PUSH(0u);
 	P4(0x8e07u, 0x10000004u);
 	P4(0x8405u, 0u);
 	P4(0x8406u, ((w - 1u) & 0x3fffu) | (((h - 1u) & 0x3fffu) << 16));
@@ -127,6 +133,13 @@ build_2d_ib(uint32_t *ib, uint64_t marker_va, uint32_t marker_val,
 	P7(0x26u, 0u);
 	P7(0x2cu, 1u);
 	PUSH(3u);
+	if (marker_va != 0) {
+		P7(0x46u, 4u);
+		PUSH(0x1du);
+		PUSH((uint32_t)(marker_va + 4u));
+		PUSH((uint32_t)((marker_va + 4u) >> 32));
+		PUSH(0xCAFE1D1Du);
+	}
 	P7(0x26u, 0u);
 #undef PUSH
 #undef P4
@@ -252,10 +265,12 @@ main(void)
 	}
 	__asm__ volatile("dsb ld" ::: "memory");
 	uint32_t marker = bo[0x2000 / 4];
+	uint32_t marker_ccu = bo[0x2004 / 4];
+	uint32_t dst_mw = bo[(0x4000 + 0x100) / 4];
 	uint32_t px0 = bo[0x4000 / 4];
 	uint32_t px_last = bo[0x4000 / 4 + 4095];
-	printf("s9gputest: GEM IB1 fence=%u marker=0x%08x px0=0x%08x px_last=0x%08x\n",
-	    sub.fence, marker, px0, px_last);
+	printf("s9gputest: GEM IB1 fence=%u marker=0x%08x ccu=0x%08x dst_mw=0x%08x px0=0x%08x px_last=0x%08x\n",
+	    sub.fence, marker, marker_ccu, dst_mw, px0, px_last);
 
 	int rc = (marker == 0xCAFE2026u && px0 == px_last && px0 != 0xdeadbeefu) ? 0 : 8;
 
