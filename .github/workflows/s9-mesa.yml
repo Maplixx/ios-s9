@@ -1,0 +1,37 @@
+name: s9-mesa
+# Build Mesa 25.0.7 (libOSMesa.8.dylib with softpipe,freedreno + SweetGPU drm bridge) for S9 iOS 16 arm64.
+on:
+  push:
+    paths:
+      - 's9/mesa/patches/**'
+      - 's9/mesa/hakios-drm/**'
+      - 's9/mesa/mk-mesa-ci.sh'
+      - '.github/workflows/s9-mesa.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          brew install meson ninja bison flex
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+      - name: Cache Mesa source tarball
+        uses: actions/cache@v4
+        with:
+          path: work/mesa/mesa-25.0.7.tar.xz
+          key: mesa-src-25.0.7
+      - name: Build Mesa 25.0.7 (OSMesa + freedreno + SweetGPU)
+        run: |
+          chmod +x s9/mesa/mk-mesa-ci.sh
+          ./s9/mesa/mk-mesa-ci.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: s9-mesa
+          path: s9/mesa/out/
+
