@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Build and sign
@@ -41,7 +41,9 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror s9membw.c -o out/s9membw
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -Wall -Werror \
             -framework CoreFoundation -framework IOKit s9batt.c -o out/s9batt
-          for t in s9top s9membw s9batt; do
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -Wall -Werror \
+            -framework CoreFoundation -framework IOKit -framework IOSurface s9gputest.c -o out/s9gputest
+          for t in s9top s9membw s9batt s9gputest; do
             codesign -f -s - "out/$t"
           done
           # S9Audio HAL driver (audio path A: iOS's sound to the PC over the USB network) and s9play
