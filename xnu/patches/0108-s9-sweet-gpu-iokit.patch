@@ -12,10 +12,10 @@ index 04cc7e9..c290ab1 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/sweet_adreno.c b/bsd/dev/sweet_adreno.c
 new file mode 100644
-index 0000000..3521df6
+index 0000000..b689ec0
 --- /dev/null
 +++ b/bsd/dev/sweet_adreno.c
-@@ -0,0 +1,683 @@
+@@ -0,0 +1,685 @@
 +/*
 + * Low-level Adreno 630 backend for SweetGPU on Samsung Galaxy S9 (SDM845).
 + *
@@ -393,7 +393,9 @@ index 0000000..3521df6
 +	gpu_fence = 0;
 +	gpu_timed = 0;
 +	*(volatile uint32_t *)(scratch_va + GPU_FENCE_AT) = 0;
-+	bzero((void *)(scratch_va + GPU_TIMES_AT), GPU_TIMES * 16U);
++	for (uint32_t zi = 0; zi < (GPU_TIMES * 16U) / 4U; zi++) {
++		((volatile uint32_t *)(scratch_va + GPU_TIMES_AT))[zi] = 0;
++	}
 +
 +	gpu_free[0].start = GPU_ADDRESSES_START;
 +	gpu_free[0].size = GPU_ADDRESSES_SIZE;
@@ -726,10 +728,10 @@ index 4deeb4d..a2636c7 100644
  	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
 diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
 new file mode 100644
-index 0000000..326b324
+index 0000000..ed11399
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetGPU.cpp
-@@ -0,0 +1,967 @@
+@@ -0,0 +1,968 @@
 +/*
 + * SweetGPU: IOKit service and user client exposing SDM845 Adreno 630 to
 + * userland through Linux msm DRM ioctl numbers/structures, plus IOSurface
@@ -1332,8 +1334,9 @@ index 0000000..326b324
 +		return kIOReturnNoMemory;
 +	}
 +	void *kptr = memory->getBytesNoCopy();
-+	bzero(kptr, (size_t)size);
-+	sweet_adreno_to_memory(kptr, size);
++	if (gGPUCached) {
++		sweet_adreno_to_memory(kptr, size);
++	}
 +
 +	IOLockLock(gGPULock);
 +	reap();
