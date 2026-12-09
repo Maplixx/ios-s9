@@ -12,10 +12,21 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch latest s9-mesa artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID=$(gh run list --workflow s9-mesa.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          test -n "$RUN_ID"
+          echo "Downloading s9-mesa artifact from run $RUN_ID"
+          mkdir -p s9/mesa/out
+          gh run download "$RUN_ID" -n s9-mesa -D s9/mesa/out
+          ls -la s9/mesa/out
+          (cd s9/mesa/out && shasum -a 256 -c SHA256SUMS)
       - name: Build and sign
         run: |
           cd s9/ios-tools
-          mkdir -p out
+          mkdir -p out obj
           # injection probe dylib (loaded into UIKit processes to prove injection)
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -dynamiclib \
             -o out/s9probe.dylib probe.c
@@ -36,7 +47,7 @@ jobs:
             codesign -f -s - --entitlements "$t.entitlements" "out/$t"
             codesign -d --entitlements - "out/$t"
           done
-          # measurement tools, read only: CPU per core and thread, memory speed, battery chain
+          # measurement tools and GPU userland tests
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror s9top.c -o out/s9top
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror s9membw.c -o out/s9membw
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -Wall -Werror \
@@ -46,6 +57,19 @@ jobs:
           for t in s9top s9membw s9batt s9gputest; do
             codesign -f -s - "out/$t"
           done
+          # OpenGL ES / OSMesa test + S9EAGL (backboardd EAGLContext shim over Freedreno/OSMesa)
+          M=../mesa/out
+          python3 mkeagl.py eagl_slots.txt "$M/gl.xml" "$M/exported-gl.txt" S9EAGL.c > obj/eagl_gen.h
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -Wall \
+            -Iobj -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
+            -dynamiclib -install_name /usr/lib/TweakInject/S9EAGL.dylib \
+            "$M/libOSMesa.8.dylib" -o out/S9EAGL.dylib S9EAGL.c gl_osmesa.c
+          codesign -f -s - out/S9EAGL.dylib
+          cp S9EAGL.plist out/
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -Wall -Werror \
+            -framework CoreFoundation -framework IOSurface \
+            "$M/libOSMesa.8.dylib" -o out/gl_test gl_test.c
+          codesign -f -s - out/gl_test
           # S9Audio HAL driver (audio path A: iOS's sound to the PC over the USB network) and s9play
           mkdir -p out/S9Audio.driver
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -Wall -Werror -bundle \
@@ -61,3 +85,4 @@ jobs:
         with:
           name: s9-ios-tools
           path: s9/ios-tools/out/
+
