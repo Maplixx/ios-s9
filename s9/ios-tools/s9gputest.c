@@ -13,6 +13,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,11 +146,12 @@ call_struct(io_connect_t conn, uint32_t sel, void *s, size_t sz)
 static int
 wait_fence(io_connect_t conn, uint32_t fence)
 {
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
+	mach_timebase_info_data_t tb = { 0, 0 };
+	mach_timebase_info(&tb);
+	uint64_t now_ns = (mach_continuous_time() * tb.numer) / tb.denom + 3000000000ULL;
 	struct msm_wait_fence w = {
 		.fence = fence,
-		.timeout = { .seconds = ts.tv_sec + 3, .nanoseconds = ts.tv_nsec },
+		.timeout = { .seconds = (int64_t)(now_ns / 1000000000ULL), .nanoseconds = (int64_t)(now_ns % 1000000000ULL) },
 	};
 	kern_return_t kr = call_struct(conn, kMsmWaitFence, &w, sizeof(w));
 	if (kr != KERN_SUCCESS) {
