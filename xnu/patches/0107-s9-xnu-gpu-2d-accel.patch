@@ -1,0 +1,164 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -22,6 +22,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/buf.h>
++#include <sys/sysctl.h>
+ #include <sys/conf.h>
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+@@ -903,6 +904,153 @@
+ 	    done, rptr, n, fault, scratch[0], fb[0], fb[2080], fb[0xfff0U / 4U], fb[0xfff8U / 4U], cb1_after);
+ }
+ 
++
++static vm_offset_t sg_ring_va, sg_scratch_va, sg_fb_va, sg_gpu3d_va, sg_smmu_va;
++static uint32_t sg_ring_mask;
++static uint64_t sg_last_us, sg_last_bytes, sg_last_runs;
++static uint32_t sg_last_done, sg_last_fault, sg_last_cb1, sg_last_fc, sg_last_fb0;
++
++static void
++sweet_gpu_init_ptrs(void)
++{
++	if (sg_ring_va && sg_gpu3d_va) return;
++	uint64_t shm_pa = 0;
++	if (!PE_parse_boot_argn("gpu_shm", &shm_pa, sizeof(shm_pa)) || shm_pa == 0) return;
++	vm_offset_t shm_va = ml_io_map((vm_offset_t)(shm_pa & ~0xFFFULL), 0x1000);
++	if (!shm_va) return;
++	volatile struct sweet_gpu_handoff *h = (volatile struct sweet_gpu_handoff *)(shm_va + (shm_pa & 0xFFFULL));
++	if (h->magic != 0x53475055484E4431ULL || h->ring_bytes < 0x8000) return;
++	sg_ring_va = ml_io_map((vm_offset_t)h->ring_pa, (vm_size_t)h->ring_bytes);
++	sg_scratch_va = ml_io_map((vm_offset_t)h->scratch_pa, 0x1000);
++	sg_fb_va = ml_io_map((vm_offset_t)h->fb_pa, (vm_size_t)h->fb_bytes);
++	sg_gpu3d_va = ml_io_map(0x05000000UL, 0x10000);
++	sg_smmu_va = ml_io_map(0x05040000UL, 0x10000);
++	sg_ring_mask = (uint32_t)(h->ring_bytes / 4U) - 1U;
++}
++
++static int
++sweet_gpu_run_blit(uint32_t dst_va, uint32_t pitch64, uint32_t w, uint32_t h, uint32_t rgba0, uint32_t rgba1, uint32_t rgba2, uint32_t rgba3, uint32_t fence_val)
++{
++	sweet_gpu_init_ptrs();
++	if (!sg_ring_va || !sg_gpu3d_va || !sg_smmu_va || !sg_fb_va) return -1;
++	lck_mtx_lock(&sweet_ufs_lock);
++	uint32_t rptr0 = *(volatile uint32_t *)(sg_gpu3d_va + (0x0806U << 2));
++	uint32_t wptr0 = *(volatile uint32_t *)(sg_gpu3d_va + (0x0807U << 2));
++	uint32_t sqe = *(volatile uint32_t *)(sg_gpu3d_va + (0x0808U << 2));
++	if (sqe != 1 || rptr0 != wptr0) {
++		lck_mtx_unlock(&sweet_ufs_lock);
++		return -2;
++	}
++	volatile uint32_t *ring = (volatile uint32_t *)sg_ring_va;
++	volatile uint32_t *fb = (volatile uint32_t *)sg_fb_va;
++	fb[0xfff8U / 4U] = 0;
++	uint32_t mask = sg_ring_mask;
++	uint32_t n = wptr0 & mask;
++#define G_PUSH(val) do { ring[n & mask] = (val); n = (n + 1U) & mask; } while (0)
++#define G_P4(reg, val) do { \
++	G_PUSH((4U << 28) | 1U | (sweet_gpu_odd_parity(1U) << 7) | ((uint32_t)(reg) << 8) | (sweet_gpu_odd_parity((uint32_t)(reg)) << 27)); \
++	G_PUSH((val)); \
++} while (0)
++#define G_P4_2(reg, a, b) do { \
++	G_PUSH((4U << 28) | 2U | (sweet_gpu_odd_parity(2U) << 7) | ((uint32_t)(reg) << 8) | (sweet_gpu_odd_parity((uint32_t)(reg)) << 27)); \
++	G_PUSH((a)); G_PUSH((b)); \
++} while (0)
++#define G_P4_4(reg, a, b, c, d) do { \
++	G_PUSH((4U << 28) | 4U | (sweet_gpu_odd_parity(4U) << 7) | ((uint32_t)(reg) << 8) | (sweet_gpu_odd_parity((uint32_t)(reg)) << 27)); \
++	G_PUSH((a)); G_PUSH((b)); G_PUSH((c)); G_PUSH((d)); \
++} while (0)
++#define G_P7(cmd, cnt) do { \
++	G_PUSH((7U << 28) | (cnt) | (sweet_gpu_odd_parity((cnt)) << 15) | ((uint32_t)(cmd) << 16) | (sweet_gpu_odd_parity((uint32_t)(cmd)) << 23)); \
++} while (0)
++	G_P4(0x8e07U, 0x10000004U);
++	G_P4(0x8405U, 0U);
++	G_P4(0x8406U, ((w - 1U) & 0x3fffU) | (((h - 1U) & 0x3fffU) << 16));
++	G_P4_4(0x8c2cU, rgba0, rgba1, rgba2, rgba3);
++	G_P4(0x8c00U, (1U << 7) | (0x30U << 8) | (0xfU << 20) | (0x10U << 24));
++	G_P4(0x8400U, (1U << 7) | (0x30U << 8) | (0xfU << 20) | (0x10U << 24));
++	G_P4(0xacc0U, 1U | (0x30U << 3) | (0xfU << 12));
++	G_P4(0x8c01U, 0U);
++	G_P4(0x8c17U, 0x430U);
++	G_P4_2(0x8c18U, dst_va, 0U);
++	G_P4(0x8c1aU, pitch64);
++	G_P7(0x26U, 0U);
++	G_P7(0x2cU, 1U); G_PUSH(3U);
++	G_P7(0x46U, 4U); G_PUSH(0x04U); G_PUSH(0x0140fff8U); G_PUSH(0U); G_PUSH(fence_val);
++	G_P7(0x26U, 0U);
++#undef G_PUSH
++#undef G_P4
++#undef G_P4_2
++#undef G_P4_4
++#undef G_P7
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(sg_gpu3d_va + (0x0807U << 2)) = n;
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t done = 0, rptr = rptr0;
++	for (int i = 0; i < 50000; i++) {
++		rptr = *(volatile uint32_t *)(sg_gpu3d_va + (0x0806U << 2));
++		if (rptr == n && fb[0xfff8U / 4U] == fence_val) {
++			done = 1;
++			break;
++		}
++	}
++	sg_last_done = done;
++	sg_last_fault = *(volatile uint32_t *)(sg_gpu3d_va + (0x0821U << 2));
++	sg_last_cb1 = *(volatile uint32_t *)(sg_smmu_va + 0x9058);
++	sg_last_fc = fb[0xfff8U / 4U];
++	sg_last_fb0 = fb[0];
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return done ? 0 : -3;
++}
++
++static int
++sysctl_sweet_gpu_status SYSCTL_HANDLER_ARGS
++{
++	char buf[220];
++	sweet_gpu_init_ptrs();
++	uint32_t rptr = sg_gpu3d_va ? *(volatile uint32_t *)(sg_gpu3d_va + (0x0806U << 2)) : 0;
++	uint32_t wptr = sg_gpu3d_va ? *(volatile uint32_t *)(sg_gpu3d_va + (0x0807U << 2)) : 0;
++	uint32_t sqe = sg_gpu3d_va ? *(volatile uint32_t *)(sg_gpu3d_va + (0x0808U << 2)) : 0;
++	uint32_t cb1 = sg_smmu_va ? *(volatile uint32_t *)(sg_smmu_va + 0x9058) : 0;
++	uint64_t mbps = (sg_last_us > 0) ? ((sg_last_bytes * 1000000ULL) / (sg_last_us * 1024ULL * 1024ULL)) : 0;
++	snprintf(buf, sizeof(buf), "sqe=%u rptr=0x%x wptr=0x%x cb1=0x%x done=%u fault=0x%x fc=0x%x fb0=0x%x runs=%llu us=%llu MB/s=%llu",
++	    sqe, rptr, wptr, cb1, sg_last_done, sg_last_fault, sg_last_fc, sg_last_fb0,
++	    (unsigned long long)sg_last_runs, (unsigned long long)sg_last_us, (unsigned long long)mbps);
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_status, "A", "S9: live Adreno 630 GPU status and last 2D blit benchmark");
++
++static int
++sysctl_sweet_gpu_test SYSCTL_HANDLER_ARGS
++{
++	int val = 0;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) return err;
++	if (val == 1) {
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		uint32_t ok = 0;
++		for (uint32_t k = 0; k < 100; k++) {
++			if (sweet_gpu_run_blit(0x01400000U, 4U, 64U, 64U, 0U, 255U, 0U, 255U, 0xF0000000U | k) == 0) ok++;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		sg_last_us = ns / 1000ULL;
++		sg_last_bytes = (uint64_t)ok * 64ULL * 64ULL * 4ULL;
++		sg_last_runs = ok;
++		printf("SWEET GPU BENCH: ok=%u/100 us=%llu bytes=%llu\n", ok, (unsigned long long)sg_last_us, (unsigned long long)sg_last_bytes);
++	} else if (val == 2) {
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		int rc = sweet_gpu_run_blit(0x02000000U, 90U, 1440U, 160U, 0U, 255U, 255U, 255U, 0xCAFE1440U);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		sg_last_us = ns / 1000ULL;
++		sg_last_bytes = (rc == 0) ? (1440ULL * 160ULL * 4ULL) : 0;
++		sg_last_runs = (rc == 0) ? 1ULL : 0ULL;
++		printf("SWEET GPU BANNER: rc=%d us=%llu cb1=0x%x\n", rc, (unsigned long long)sg_last_us, sg_last_cb1);
++	}
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_test, "I", "S9: 1=100x 2D blit bench, 2=draw cyan GPU banner on display");
++
+ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
