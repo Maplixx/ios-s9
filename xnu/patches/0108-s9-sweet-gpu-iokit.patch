@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..b689ec0
 --- /dev/null
 +++ b/bsd/dev/sweet_adreno.c
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,688 @@
 +/*
 + * Low-level Adreno 630 backend for SweetGPU on Samsung Galaxy S9 (SDM845).
 + *
