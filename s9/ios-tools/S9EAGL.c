@@ -4143,10 +4143,11 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
 	pixels = IOSurfaceGetPixelFormat(surface);
 	if (target != GL_TEXTURE_2D || texture == 0 || (pixels != 'BGRA' && pixels != 'b3a8' && pixels != 0) ||
-	    IOSurfaceGetBytesPerElement(surface) != 4 || IOSurfaceGetPlaneCount(surface) != 0 ||
+	    (pixels != 'b3a8' && (IOSurfaceGetBytesPerElement(surface) != 4 || IOSurfaceGetPlaneCount(surface) != 0)) ||
 	    (image = image_new(e, (GLuint)texture, surface)) == NULL) {
-		say("hakios-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s': not done\n", target, texture,
-		    (const char *)&(uint32_t){ __builtin_bswap32(pixels) });
+		say("hakios-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s' (bpe=%zu planes=%zu): not done\n", target, texture,
+		    (const char *)&(uint32_t){ __builtin_bswap32(pixels) },
+		    IOSurfaceGetBytesPerElement(surface), IOSurfaceGetPlaneCount(surface));
 		return NO;
 	}
 	image->target = true;
