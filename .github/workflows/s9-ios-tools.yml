@@ -62,7 +62,7 @@ jobs:
           python3 mkeagl.py eagl_slots.txt "$M/gl.xml" "$M/exported-gl.txt" S9EAGL.c > obj/eagl_gen.h
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os -Wall \
             -Iobj -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
-            -dynamiclib -install_name /usr/lib/TweakInject/S9EAGL.dylib \
+            -dynamiclib -Wl,-not_for_dyld_shared_cache -install_name /usr/lib/TweakInject/S9EAGL.dylib \
             "$M/libOSMesa.8.dylib" -o out/S9EAGL.dylib S9EAGL.c gl_osmesa.c
           codesign -f -s - out/S9EAGL.dylib
           cp S9EAGL.plist out/
