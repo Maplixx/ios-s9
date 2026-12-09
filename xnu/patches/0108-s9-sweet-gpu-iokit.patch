@@ -113,7 +113,7 @@ index 0000000..b689ec0
 +#define S9_MAX_FREQ_HZ              550000000ULL
 +#define S9_HIGHEST_BANK_BIT         15ULL
 +#define S9_UBWC_SWIZZLE             6ULL
-+#define S9_MACROTILE_MODE           1ULL
++#define S9_MACROTILE_MODE           0ULL
 +
 +struct sweet_gpu_handoff {
 +	uint64_t magic;
@@ -401,8 +401,9 @@ index 0000000..b689ec0
 +	gpu_free[0].size = GPU_ADDRESSES_SIZE;
 +	gpu_free_count = 1;
 +	adreno_ready_flag = true;
-+	printf("SWEET GPU: Adreno 630 ready ttbr0=0x%llx wptr=0x%x cb1_fsr=0x%x\n",
-+	    (unsigned long long)ttbr, ring_at, rd32(smmu_va, cb_ctx_off + SMMU_CB_FSR));
++	printf("SWEET GPU: Adreno 630 ready ttbr0=0x%llx wptr=0x%x cb1_fsr=0x%x fault=0x%x cp_int=0x%x\n",
++	    (unsigned long long)ttbr, ring_at, rd32(smmu_va, cb_ctx_off + SMMU_CB_FSR),
++	    rd32(gpu3d_va, CP_HW_FAULT), rd32(gpu3d_va, CP_INTERRUPT_STATUS));
 +	return true;
 +}
 +
@@ -423,7 +424,6 @@ index 0000000..b689ec0
 +{
 +	switch (which) {
 +	case 0x01: /* MSM_PARAM_GPU_ID */
-+	case 0x06: /* MSM_PARAM_GMEM_PHYS_BASE */
 +	case 0x08: /* MSM_PARAM_PP_PGTABLE */
 +	case 0x09: /* MSM_PARAM_FAULTS */
 +	case 0x0a: /* MSM_PARAM_SUSPENDS */
@@ -432,6 +432,9 @@ index 0000000..b689ec0
 +		return true;
 +	case 0x02: /* MSM_PARAM_GMEM_SIZE */
 +		*value = S9_GMEM_SIZE;
++		return true;
++	case 0x06: /* MSM_PARAM_GMEM_PHYS_BASE */
++		*value = 0x100000ULL;
 +		return true;
 +	case 0x03: /* MSM_PARAM_CHIP_ID */
 +		*value = S9_CHIP_ID;
