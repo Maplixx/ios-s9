@@ -1,0 +1,606 @@
+diff --git a/bsd/dev/sweet_adreno.c b/bsd/dev/sweet_adreno.c
+index 467d367..95f4d5e 100644
+--- a/bsd/dev/sweet_adreno.c
++++ b/bsd/dev/sweet_adreno.c
+@@ -29,10 +29,23 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ #define SWEET_GPU_HANDOFF_MAGIC     0x53475055484E4431ULL
+ #define GPUCC_PHYS                  0x05090000UL
++#define GPUCC_PLL0_MODE             0x0000U
++#define GPUCC_PLL0_L_VAL            0x0004U
+ #define GPUCC_CX_GDSCR              0x106cU
+ #define GPUCC_GX_GDSCR              0x100cU
+ #define GDSC_PWR_ON                 (1U << 31)
+ 
++#define GMU_PHYS                    0x0506a000UL
++#define GMU_MAP_LEN                 0x16000U
++#define GMU_OFF(n)                  (((uint32_t)(n) - 0x1A800U) << 2)
++#define GMU_DCVS_ACK_OPTION         0x1CBFCU
++#define GMU_DCVS_PERF_SETTING       0x1CBFDU
++#define GMU_DCVS_BW_SETTING         0x1CBFEU
++#define GMU_DCVS_RETURN             0x1CBFFU
++#define GMU_GMU2HOST_INTR_CLR       0x1F991U
++#define GMU_GMU2HOST_INTR_INFO      0x1F992U
++#define GMU_HOST2GMU_INTR_SET       0x1F994U
++
+ #define GPU3D_PHYS                  0x05000000UL
+ #define GPU_WORD(w)                 ((uint32_t)(w) << 2)
+ #define RBBM_SW_RESET_CMD           GPU_WORD(0x0043)
+@@ -119,7 +132,14 @@ struct sweet_gpu_handoff {
+ };
+ 
+ static bool adreno_ready_flag;
+-static vm_offset_t gpucc_va, gpu3d_va, smmu_va, ring_va, scratch_va;
++static vm_offset_t gpucc_va, gpu3d_va, smmu_va, gmu_va, ring_va, scratch_va;
++static lck_grp_t *gmu_lck_grp;
++static lck_mtx_t *gmu_lock;
++static uint32_t gpu_cur_level = 7U, gpu_last_dcvs_ret = 0U;
++static int gpu_level_override = -1;
++extern void sweet_power_kick(void);
++extern void sweet_power_recheck(void);
++bool sweet_adreno_set_level(uint32_t level);
+ static uint32_t cb_ctx_off;
+ static uint32_t ring_words, ring_mask, ring_at;
+ static uint32_t saved_rb_lo, saved_rb_hi, saved_rb_cntl, saved_sqe_lo, saved_sqe_hi;
+@@ -135,6 +155,48 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_exact, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_e
+ SYSCTL_QUAD(_kern, OID_AUTO, sweet_gpu_recoveries, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_recoveries,
+     "S9: Adreno CP/RBBM fault recoveries");
+ 
++static int
++sysctl_sweet_gpu_freq SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	static const uint32_t mhz[8] = { 0, 257, 342, 414, 520, 596, 675, 710 };
++	uint32_t pm = gpucc_va ? rd32(gpucc_va, GPUCC_PLL0_MODE) : 0;
++	uint32_t pl = gpucc_va ? rd32(gpucc_va, GPUCC_PLL0_L_VAL) : 0;
++	uint32_t lv = __atomic_load_n(&gpu_cur_level, __ATOMIC_RELAXED);
++	char buf[128];
++	snprintf(buf, sizeof(buf), "level %u (%u MHz) pll_l=0x%x mode=0x%x ret=0x%x",
++	    lv, lv < 8 ? mhz[lv] : 0, pl & 0xffU, pm,
++	    __atomic_load_n(&gpu_last_dcvs_ret, __ATOMIC_RELAXED));
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_freq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_freq, "A", "S9: current Adreno 630 GMU perf level and PLL0 status");
++
++static int
++sysctl_sweet_gpu_level SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = __atomic_load_n(&gpu_level_override, __ATOMIC_RELAXED), changed = 0;
++	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (err || !changed) {
++		return err;
++	}
++	if (v != -1 && (v < 1 || v > 7)) {
++		return EINVAL;
++	}
++	__atomic_store_n(&gpu_level_override, v, __ATOMIC_RELAXED);
++	if (v >= 1) {
++		(void)sweet_adreno_set_level((uint32_t)v);
++	} else {
++		sweet_power_recheck();
++	}
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_level, "I", "S9: -1 = auto DCVS, 1..7 = lock Adreno perf level");
++
+ static struct {
+ 	uint64_t start, size;
+ } gpu_free[1024];
+@@ -332,7 +394,16 @@ sweet_adreno_init(void)
+ 		return false;
+ 	}
+ 
++	uint64_t gmu_pa = GMU_PHYS;
++	(void)PE_parse_boot_argn("gmu_base", &gmu_pa, sizeof(gmu_pa));
++	if (gmu_lck_grp == NULL) {
++		gmu_lck_grp = lck_grp_alloc_init("sweet.gmu", LCK_GRP_ATTR_NULL);
++	}
++	if (gmu_lock == NULL && gmu_lck_grp != NULL) {
++		gmu_lock = lck_mtx_alloc_init(gmu_lck_grp, LCK_ATTR_NULL);
++	}
+ 	gpucc_va = ml_io_map(GPUCC_PHYS, 0x2000);
++	gmu_va = ml_io_map((vm_offset_t)gmu_pa, GMU_MAP_LEN);
+ 	gpu3d_va = ml_io_map(GPU3D_PHYS, 0x10000);
+ 	smmu_va = ml_io_map(SMMU_PHYS, 0x10000);
+ 	ring_va = ml_io_map((vm_offset_t)h->ring_pa, (vm_size_t)h->ring_bytes);
+@@ -669,12 +740,68 @@ sweet_adreno_wait_for_display(uint32_t fence, uint64_t ms)
+ 	}
+ }
+ 
++bool
++sweet_adreno_set_level(uint32_t level)
++{
++	if (!adreno_ready_flag || !gmu_va) {
++		return false;
++	}
++	int ov = __atomic_load_n(&gpu_level_override, __ATOMIC_RELAXED);
++	if (ov >= 1 && ov <= 7) {
++		level = (uint32_t)ov;
++	}
++	if (level < 1U) {
++		level = 1U;
++	}
++	if (level > 7U) {
++		level = 7U;
++	}
++	if (gmu_lock != NULL) {
++		lck_mtx_lock(gmu_lock);
++	}
++	if (__atomic_load_n(&gpu_cur_level, __ATOMIC_RELAXED) == level) {
++		if (gmu_lock != NULL) {
++			lck_mtx_unlock(gmu_lock);
++		}
++		return true;
++	}
++	wr32(gmu_va, GMU_OFF(GMU_DCVS_ACK_OPTION), 0U);
++	wr32(gmu_va, GMU_OFF(GMU_DCVS_PERF_SETTING), (3U << 28) | level);
++	wr32(gmu_va, GMU_OFF(GMU_DCVS_BW_SETTING), 0xffU);
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gmu_va, GMU_OFF(GMU_HOST2GMU_INTR_SET), 1U << 23);
++	__asm__ volatile("dsb sy" ::: "memory");
++	bool ack = false;
++	for (int i = 0; i < 100; i++) {
++		if (rd32(gmu_va, GMU_OFF(GMU_GMU2HOST_INTR_INFO)) & (1U << 31)) {
++			ack = true;
++			break;
++		}
++		delay_for_interval(100, NSEC_PER_USEC);
++	}
++	if (ack) {
++		wr32(gmu_va, GMU_OFF(GMU_GMU2HOST_INTR_CLR), 1U << 31);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++	wr32(gmu_va, GMU_OFF(GMU_HOST2GMU_INTR_SET), 1U << 31);
++	__asm__ volatile("dsb sy" ::: "memory");
++	__atomic_store_n(&gpu_last_dcvs_ret, rd32(gmu_va, GMU_OFF(GMU_DCVS_RETURN)), __ATOMIC_RELAXED);
++	if (ack) {
++		__atomic_store_n(&gpu_cur_level, level, __ATOMIC_RELAXED);
++	}
++	if (gmu_lock != NULL) {
++		lck_mtx_unlock(gmu_lock);
++	}
++	return ack;
++}
++
+ uint32_t
+ sweet_adreno_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+ 	if (!adreno_ready_flag || count == 0) {
+ 		return 0;
+ 	}
++	sweet_power_kick();
+ 	if (sweet_adreno_faulted() && !sweet_adreno_recover("fault before submit")) {
+ 		return 0;
+ 	}
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 9fdd1f7..3bbf46f 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -33,7 +33,8 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void sweet_touch_init(void);
+-void sweet_touch_wake(void);
++void sweet_touch_set_display(bool on);
++extern void sweet_power_kick(void);
+ 
+ #define TOUCH_NORTH_PA   0x03900000u /* DT TLMM + NORTH (0x500000) */
+ #define TOUCH_NORTH_LEN  0x00081000u /* through GPIO128 */
+@@ -85,7 +86,7 @@ static struct {
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
+ } st;
+ static int touch_sleep_chan;
+-static volatile UInt32 touch_ready, touch_wake_pending, touch_reset_req;
++static volatile UInt32 touch_ready, touch_wake_pending, touch_reset_req, touch_display_off;
+ static uint64_t sweet_touch_events, sweet_touch_errors, sweet_touch_recoveries;
+ SYSCTL_QUAD(_kern, OID_AUTO, sweet_touch_events, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_touch_events,
+     "S9: sec_ts touch packets processed");
+@@ -567,6 +568,12 @@ touch_thread(void *arg, wait_result_t result)
+ 			}
+ 			errors = stuck_irq = idle_ticks = 0;
+ 		}
++		if (touch_display_off) {
++			stuck_irq = 0;
++			idle_ticks = 0;
++			touch_wait(100);
++			continue;
++		}
+ 		if (!touch_level(TS_IRQ)) {
+ 			bool coord = false;
+ 			int err = touch_sects(&coord);
+@@ -585,6 +592,7 @@ touch_thread(void *arg, wait_result_t result)
+ 				errors = 0;
+ 				if (coord) {
+ 					stuck_irq = 0;
++					sweet_power_kick();
+ 				} else if (++stuck_irq >= 400) {
+ 					sects_recover("irq stuck low");
+ 					stuck_irq = 0;
+@@ -783,11 +791,16 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_touch_reset, CTLTYPE_INT | CTLFLAG_RW | CTLFL
+     0, 0, sysctl_sweet_touch_reset, "I", "S9: write 1 to re-arm sec_ts touchscreen");
+ 
+ void
+-sweet_touch_wake(void)
++sweet_touch_set_display(bool on)
+ {
+-	if (touch_ready != 0) {
+-		OSCompareAndSwap(0, 1, &touch_wake_pending);
+-		thread_wakeup(&touch_sleep_chan);
++	if (on) {
++		OSCompareAndSwap(1, 0, &touch_display_off);
++		if (touch_ready != 0) {
++			OSCompareAndSwap(0, 1, &touch_wake_pending);
++			thread_wakeup(&touch_sleep_chan);
++		}
++	} else {
++		OSCompareAndSwap(0, 1, &touch_display_off);
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 793196f..2cb64be 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -14,14 +14,23 @@
+ #include <machine/atomic.h>
+ #include <kern/clock.h>
+ #include <kern/processor.h>
++#include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
++#include <libkern/OSAtomic.h>
+ #include <libkern/libkern.h>
+ #include <sys/sysctl.h>
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++extern "C" int sweet_bind_current_thread(int cpu);
++extern "C" void thread_set_thread_name(thread_t th, const char *name);
++extern "C" kern_return_t thread_terminate(thread_t);
++extern "C" bool sweet_adreno_set_level(uint32_t level);
++extern "C" void sweet_power_kick(void);
++extern "C" void sweet_power_display(bool on);
++extern "C" void sweet_power_recheck(void);
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -145,6 +154,33 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* The three OSM blocks (L3, silver, gold), mapped once at boot. */
+ static const uint64_t sweet_osm_pa[3] = { 0x17d41000ULL, 0x17d43000ULL, 0x17d45800ULL };
+ static volatile uint32_t *sweet_osm_va[3];
++static const bool sweet_osm_per_core[3] = { false, true, true };
++static int32_t sweet_osm_rows[3][3]; /* [mode: 0=sleep, 1=idle, 2=active][cluster] */
++static int sweet_cpu_mode = 2;
++static bool sweet_cpu_enabled = false;
++static int sweet_powersave = 1;
++static int sweet_power_sleep_chan;
++static volatile UInt32 sweet_power_ready = 0;
++static bool sweet_display_on = true;
++static uint64_t sweet_last_active_abs = 0;
++
++static int
++sysctl_sweet_powersave SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = __atomic_load_n(&sweet_powersave, __ATOMIC_RELAXED), changed = 0;
++	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (err || !changed) {
++		return err;
++	}
++	__atomic_store_n(&sweet_powersave, v ? 1 : 0, __ATOMIC_RELAXED);
++	sweet_power_recheck();
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_powersave, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_powersave, "I",
++    "S9: 1 = scale down CPU/GPU clocks on screen-off and idle, 0 = always max");
+ 
+ /*
+  * sysctl kern.sweet_cpu_freq: each cluster's clock now, from the OSM's
+@@ -175,17 +211,15 @@ sysctl_sweet_cpu_freq SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_kern, OID_AUTO, sweet_cpu_freq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_sweet_cpu_freq, "A", "S9: current L3, silver and gold clocks from the OSM (after hardware limits)");
+ 
+-static void
+-sweet_osm_set(const char *name, volatile uint32_t *osm, uint32_t max_mhz, bool per_core_ok)
++static int
++sweet_osm_find(volatile uint32_t *osm, uint32_t min_mhz, uint32_t max_mhz, bool want_low, uint32_t *khz_out)
+ {
+-	uint32_t prev_khz = 0, prev_cc = 0, best_khz = 0;
++	uint32_t prev_khz = 0, prev_cc = 0, best_khz = want_low ? 0xFFFFFFFFU : 0U;
+ 	int best = -1;
+ 
+ 	if (osm == NULL) {
+-		IOLog("SWEET CPU: %s OSM not mapped, left as is\n", name);
+-		return;
++		return -1;
+ 	}
+-
+ 	for (int i = 0; i < SWEET_OSM_ROWS; i++) {
+ 		uint32_t v = osm[SWEET_OSM_FREQ(i) / 4];
+ 		uint32_t khz = (v >> 30) ? 19200 * (v & 0xff) : 300000;
+@@ -195,27 +229,149 @@ sweet_osm_set(const char *name, volatile uint32_t *osm, uint32_t max_mhz, bool p
+ 		}
+ 		prev_khz = khz;
+ 		prev_cc = cc;
+-		if (cc == 4 && khz / 1000 <= max_mhz && khz >= best_khz) {
+-			best = i;
+-			best_khz = khz;
++		if (cc == 4 && khz / 1000 >= min_mhz && khz / 1000 <= max_mhz) {
++			if (want_low ? (khz <= best_khz) : (khz >= best_khz)) {
++				best = i;
++				best_khz = khz;
++			}
+ 		}
+ 	}
+-	if (best < 0) {
+-		IOLog("SWEET CPU: %s OSM: no row <= %u MHz, left as is\n", name, max_mhz);
++	if (best >= 0 && khz_out != NULL) {
++		*khz_out = best_khz;
++	}
++	return best;
++}
++
++static void
++sweet_osm_write_row(int cluster, int32_t row)
++{
++	volatile uint32_t *osm = sweet_osm_va[cluster];
++	if (osm == NULL || row < 0) {
+ 		return;
+ 	}
+-	uint32_t was = osm[SWEET_OSM_DESIRED(0) / 4];
+-	bool per_core = per_core_ok && (osm[SWEET_OSM_DCVS_CTRL / 4] & 1);
++	bool per_core = sweet_osm_per_core[cluster] && (osm[SWEET_OSM_DCVS_CTRL / 4] & 1);
+ 	for (int c = 0; c < (per_core ? 4 : 1); c++) {
+-		osm[SWEET_OSM_DESIRED(c) / 4] = (uint32_t)best;
++		osm[SWEET_OSM_DESIRED(c) / 4] = (uint32_t)row;
++	}
++}
++
++static void
++sweet_cpu_apply_mode(int mode)
++{
++	if (!sweet_cpu_enabled) {
++		return;
++	}
++	int prev = __atomic_exchange_n(&sweet_cpu_mode, mode, __ATOMIC_ACQ_REL);
++	if (prev == mode) {
++		return;
++	}
++	for (int i = 0; i < 3; i++) {
++		sweet_osm_write_row(i, sweet_osm_rows[mode][i]);
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	IOLog("SWEET CPU: %s OSM row %u -> %d (%u MHz)\n", name, was, best, best_khz / 1000);
++}
++
++static void
++sweet_power_thread(void *arg __unused, wait_result_t result __unused)
++{
++	(void)sweet_bind_current_thread(1);
++	int gpu_mode = -1; /* -1=unknown, 1=idle/sleep (level 1), 2=active (level 7) */
++	uint64_t idle_holdoff = 0;
++	nanoseconds_to_absolutetime(2000ULL * NSEC_PER_MSEC, &idle_holdoff);
++
++	for (;;) {
++		bool on = __atomic_load_n(&sweet_display_on, __ATOMIC_ACQUIRE);
++		bool ps = (__atomic_load_n(&sweet_powersave, __ATOMIC_RELAXED) != 0);
++		int target = 2;
++		if (ps) {
++			if (!on) {
++				target = 0; /* display off: min CPU & GPU clocks */
++			} else {
++				uint64_t now = mach_absolute_time();
++				uint64_t last = __atomic_load_n(&sweet_last_active_abs, __ATOMIC_RELAXED);
++				if (now > last && (now - last) >= idle_holdoff) {
++					target = 1; /* display on idle: cool mid CPU & min GPU */
++				}
++			}
++		}
++		sweet_cpu_apply_mode(target);
++		int want_gpu = (target == 2) ? 2 : 1;
++		if (want_gpu != gpu_mode) {
++			if (sweet_adreno_set_level(want_gpu == 2 ? 7U : 1U)) {
++				gpu_mode = want_gpu;
++			}
++		} else {
++			/* Honor runtime sysctl override clearing (-1 -> auto). */
++			(void)sweet_adreno_set_level(want_gpu == 2 ? 7U : 1U);
++		}
++		if (target != 2 || !ps) {
++			/* Sleeping or already idle: sleep with 0 timer wakeups until kick/wake. */
++			(void)assert_wait(&sweet_power_sleep_chan, THREAD_UNINT);
++			bool recheck_on = __atomic_load_n(&sweet_display_on, __ATOMIC_ACQUIRE);
++			bool recheck_ps = (__atomic_load_n(&sweet_powersave, __ATOMIC_RELAXED) != 0);
++			uint64_t now2 = mach_absolute_time();
++			uint64_t last2 = __atomic_load_n(&sweet_last_active_abs, __ATOMIC_RELAXED);
++			bool now_active = (recheck_on && (now2 <= last2 || (now2 - last2) < idle_holdoff)) || !recheck_ps;
++			if (now_active && target != 2) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			} else {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		} else {
++			uint64_t deadline = 0;
++			clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++			(void)assert_wait_deadline(&sweet_power_sleep_chan, THREAD_UNINT, deadline);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++extern "C" void
++sweet_power_recheck(void)
++{
++	if (__atomic_load_n(&sweet_display_on, __ATOMIC_RELAXED) ||
++	    __atomic_load_n(&sweet_powersave, __ATOMIC_RELAXED) == 0) {
++		__atomic_store_n(&sweet_last_active_abs, mach_absolute_time(), __ATOMIC_RELAXED);
++		sweet_cpu_apply_mode(2);
++	}
++	if (__atomic_load_n(&sweet_power_ready, __ATOMIC_ACQUIRE)) {
++		thread_wakeup(&sweet_power_sleep_chan);
++	}
++}
++
++extern "C" void
++sweet_power_kick(void)
++{
++	__atomic_store_n(&sweet_last_active_abs, mach_absolute_time(), __ATOMIC_RELAXED);
++	if (__atomic_load_n(&sweet_display_on, __ATOMIC_RELAXED) &&
++	    __atomic_load_n(&sweet_cpu_mode, __ATOMIC_RELAXED) != 2) {
++		sweet_cpu_apply_mode(2);
++		if (__atomic_load_n(&sweet_power_ready, __ATOMIC_ACQUIRE)) {
++			thread_wakeup(&sweet_power_sleep_chan);
++		}
++	}
++}
++
++extern "C" void
++sweet_power_display(bool on)
++{
++	__atomic_store_n(&sweet_display_on, on, __ATOMIC_RELEASE);
++	if (on) {
++		__atomic_store_n(&sweet_last_active_abs, mach_absolute_time(), __ATOMIC_RELAXED);
++		sweet_cpu_apply_mode(2);
++	} else if (__atomic_load_n(&sweet_powersave, __ATOMIC_RELAXED) != 0) {
++		sweet_cpu_apply_mode(0);
++	}
++	if (__atomic_load_n(&sweet_power_ready, __ATOMIC_ACQUIRE)) {
++		thread_wakeup(&sweet_power_sleep_chan);
++	}
+ }
+ 
+ static void
+ sweet_cpu_clocks(void)
+ {
++	static const char *const names[3] = { "L3", "silver", "gold" };
++	static const uint32_t idle_max[3] = { 748, 1056, 1132 };
+ 	uint32_t on = 1, gold_mhz = 2649;
+ 	for (int i = 0; i < 3; i++) {
+ 		sweet_osm_va[i] = (volatile uint32_t *)ml_io_map(sweet_osm_pa[i], 0x1000);
+@@ -224,11 +380,41 @@ sweet_cpu_clocks(void)
+ 	PE_parse_boot_argn("sweetcpu_mhz", &gold_mhz, sizeof(gold_mhz));
+ 	if (!on) {
+ 		IOLog("SWEET CPU: clocks left as ABL set them (sweetcpu=0)\n");
+-		return;
++	} else {
++		const uint32_t active_max[3] = { 1478, 1689, gold_mhz };
++		for (int i = 0; i < 3; i++) {
++			volatile uint32_t *osm = sweet_osm_va[i];
++			uint32_t ak = 0, ik = 0, sk = 0;
++			sweet_osm_rows[2][i] = sweet_osm_find(osm, 0, active_max[i], false, &ak);
++			sweet_osm_rows[1][i] = sweet_osm_find(osm, 500, idle_max[i], false, &ik);
++			if (sweet_osm_rows[1][i] < 0) {
++				sweet_osm_rows[1][i] = sweet_osm_rows[2][i];
++				ik = ak;
++			}
++			sweet_osm_rows[0][i] = sweet_osm_find(osm, 500, 900, true, &sk);
++			if (sweet_osm_rows[0][i] < 0) {
++				sweet_osm_rows[0][i] = sweet_osm_find(osm, 0, 900, true, &sk);
++			}
++			if (sweet_osm_rows[0][i] < 0) {
++				sweet_osm_rows[0][i] = sweet_osm_rows[1][i];
++				sk = ik;
++			}
++			uint32_t was = osm != NULL ? osm[SWEET_OSM_DESIRED(0) / 4] : 0;
++			sweet_osm_write_row(i, sweet_osm_rows[2][i]);
++			IOLog("SWEET CPU: %s OSM row %u -> %d (%u MHz; idle %d/%u, sleep %d/%u)\n",
++			    names[i], was, sweet_osm_rows[2][i], ak / 1000,
++			    sweet_osm_rows[1][i], ik / 1000, sweet_osm_rows[0][i], sk / 1000);
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		sweet_cpu_enabled = true;
++	}
++	__atomic_store_n(&sweet_last_active_abs, mach_absolute_time(), __ATOMIC_RELAXED);
++	thread_t pth = THREAD_NULL;
++	if (kernel_thread_start(sweet_power_thread, NULL, &pth) == KERN_SUCCESS) {
++		thread_set_thread_name(pth, "sweet.power");
++		thread_deallocate(pth);
++		OSCompareAndSwap(0, 1, &sweet_power_ready);
+ 	}
+-	sweet_osm_set("L3", sweet_osm_va[0], 1478, false);
+-	sweet_osm_set("silver", sweet_osm_va[1], 1689, true);
+-	sweet_osm_set("gold", sweet_osm_va[2], gold_mhz, true);
+ }
+ 
+ /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 37482cf..4acdda2 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -58,7 +58,9 @@ extern "C" void thread_set_thread_name(thread_t th, const char *name);  /* osfmk
+ extern "C" bool sweet_adreno_ready(void);
+ extern "C" bool sweet_adreno_done(uint32_t fence);
+ extern "C" bool sweet_adreno_wait_for_display(uint32_t fence, uint64_t ms);
+-extern "C" void sweet_touch_wake(void);
++extern "C" void sweet_touch_set_display(bool on);
++extern "C" void sweet_power_display(bool on);
++extern "C" void sweet_power_kick(void);
+ 
+ /*
+  * Galaxy S9: the framebuffer's own threads (the present work loop: cache
+@@ -638,13 +640,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
+-	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+-		IOMobileFramebufferUserClient *client =
+-		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+-		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+-	}
+ 	if (fb->fPowerOff) {
+-		/* Fade out: halve every channel each vsync, then black, then idle. */
++		/* Fade out: halve every channel each vsync, then black, then low-rate idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+ 			fb->fFadeStep = step + 1;
+@@ -661,10 +658,17 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			fb->markRows(0, fb->fHeight);
+ 			fb->cleanRows();
+ 			IOLockUnlock(fb->fShowLock);
++			sender->setTimeoutUS(fb->fVsyncUS);
++		} else {
++			sender->setTimeoutUS(100000);
+ 		}
+-		sender->setTimeoutUS(fb->fVsyncUS);
+ 		return;
+ 	}
++	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++		IOMobileFramebufferUserClient *client =
++		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
++		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
++	}
+ 	if (!fb->fVsync60) {
+ 		bool redraw = fb->fDirty;       /* display back on: show the latest frame */
+ 		IOLockUnlock(fb->fLock);
+@@ -876,6 +880,7 @@ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	static uint32_t dirty_logged;
++	sweet_power_kick();
+ 	uint32_t id = get32(rec, 0x50);
+ 	int32_t y0 = 0, y1 = 0;
+ 	bool part = sweet_fb_swap_dirty(rec, fLogicalH, &y0, &y1);
+@@ -1417,8 +1422,14 @@ AppleCLCD::setPower(bool off)
+ 	IOLockUnlock(fLock);
+ 	if (changed && off) {
+ 		blank();
++		sweet_touch_set_display(false);
++		sweet_power_display(false);
+ 	} else if (changed && !off) {
+-		sweet_touch_wake();
++		sweet_power_display(true);
++		sweet_touch_set_display(true);
++		if (!fVsync60 && fPresentSrc != NULL) {
++			fPresentSrc->interruptOccurred(NULL, NULL, 0);
++		}
+ 	}
+ }
+ 
