@@ -788,6 +788,25 @@ surface_to_texture(struct eagl *e, struct image *image)
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
 	    image->format, image->type, base);
+	{
+		static unsigned dbg_up;
+		GLenum gerr = glGetError();
+		if (dbg_up < 25 || gerr != 0) {
+			uint32_t w0 = 0, w1 = 0, wm = 0;
+			size_t nz = 0, tot = row * (size_t)image->height;
+			if (base != NULL && row >= 8 && image->height >= 1) {
+				memcpy(&w0, base, 4);
+				memcpy(&w1, base + 4, 4);
+				size_t mid = row * (size_t)(image->height / 2) + ((size_t)(image->width / 2) * pixel);
+				if (mid + 4 <= tot) memcpy(&wm, base + mid, 4);
+				for (size_t k = 0; k < tot; k += 64) nz += base[k] != 0;
+			}
+			say("hakios-gl: dbg_upload #%u surf=%u fmt='%.4s' %dx%d row=%zu px=%u int=%#x fmt=%#x type=%#x af=%d tgt=%d base=%p w=[%08x,%08x,mid=%08x] nz=%zu err=%#x\n",
+			    dbg_up++, IOSurfaceGetID(surface), (const char *)&(uint32_t){ __builtin_bswap32(IOSurfaceGetPixelFormat(surface)) },
+			    image->width, image->height, row, pixel, image->internal, image->format, image->type,
+			    image->alpha_first, image->target, (void *)base, w0, w1, wm, nz, gerr);
+		}
+	}
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
 	if (trace_placing) {
@@ -4111,8 +4130,11 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 	if (IOSurfaceGetID(surface) == 0 && IOSurfaceGetWidth(surface) == 0) {
 		static unsigned unbacked;
 		if (unbacked++ < 8) {
-			say("hakios-gl: -texImageIOSurface: unbacked surface (id=0, 0x0) for texture %d (%d x %d), skipping\n",
-			    texture, width, height);
+			const char *cls = object_getClassName((id)surface);
+			size_t alloc = IOSurfaceGetAllocSize(surface);
+			void *ba = IOSurfaceGetBaseAddress(surface);
+			say("hakios-gl: -texImageIOSurface: unbacked surface (id=0, 0x0) cls=%s alloc=%zu base=%p for texture %d (%d x %d int=%#lx fmt=%#lx type=%#lx)\n",
+			    cls ? cls : "?", alloc, ba, texture, width, height, internal, format, type);
 		}
 		eagl_leave(e, 0x970);
 		return NO;
