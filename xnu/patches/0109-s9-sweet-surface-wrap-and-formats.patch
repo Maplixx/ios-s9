@@ -1,0 +1,356 @@
+From: Seven <seven@users.noreply.github.com>
+Subject: [PATCH] s9: support IOSurfaceAddress, WrapClientImage, and w30r/b3a8 in SweetSurface
+
+---
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -39,11 +39,13 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
++#include <mach/vm_param.h>
+ #include <sys/sysctl.h>
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+ 	kSweetSurfaceLookup             = 4,
++	kSweetSurfaceWrapClientImage    = 6,
+ 	kSweetSurfaceLimits             = 13,
+ 	kSweetSurfaceLookupFromPort     = 34,
+ 	kSweetSurfaceCreatePort         = 35,
+@@ -105,6 +107,10 @@
+ 		IOLockUnlock(sweet_surface_lock);
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
++	if (clientPrepared && memory != NULL) {
++		memory->complete();
++		clientPrepared = false;
++	}
+ 	OSSafeReleaseNULL(memory);
+ 	OSSafeReleaseNULL(state);
+ 	OSObject::free();
+@@ -389,34 +395,67 @@
+ 	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
+ }
+ 
++static uint16_t
++sweet_default_bpe(uint32_t format)
++{
++	switch (format) {
++	case 'L008':
++	case 'A008':
++	case 0x00000008:
++		return 1;
++	case 'LA08':
++	case '2C08':
++	case 'L565':
++	case 'B565':
++	case 'R565':
++	case '565l':
++	case 'L555':
++	case '2vuy':
++	case 'yuvs':
++	case 'yuvf':
++	case 'L016':
++	case 'L00h':
++		return 2;
++	case 'RGhA':
++		return 8;
++	case 'RGfA':
++		return 16;
++	default:
++		return 4;
++	}
++}
++
+ /* Geometry from the creation properties (IOSurface.h keys). */
+ static IOReturn
+-sweet_surface_layout(SweetSurface *s, OSDictionary *props)
++sweet_surface_layout(SweetSurface *s, OSDictionary *props, bool wrapped)
+ {
+-	uint64_t end;
++	uint64_t end = 0;
++	bool onePlane = false;
+ 
+ 	s->width = sweet_dict_u32(props, "IOSurfaceWidth", 0);
+ 	s->height = sweet_dict_u32(props, "IOSurfaceHeight", 0);
+-	s->bytesPerElement = (uint16_t)sweet_dict_u32(props, "IOSurfaceBytesPerElement", 4);
++	uint32_t bpe = sweet_dict_u32(props, "IOSurfaceBytesPerElement", 0);
+ 	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
+ 	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
++	if (s->pixelFormat == 'w30r' || s->pixelFormat == 'l10r' || s->pixelFormat == 'w30R') {
++		s->pixelFormat = 'BGRA';
++	}
++	if (s->pixelFormat == 'b3a8') {
++		s->pixelFormat = 'BGRA';
++		onePlane = true;
++	}
+ 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
+ 	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
+-	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
+-		return kIOReturnBadArgument;
+-	}
+-	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
+-	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
+-	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++	    bpe > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 
+-	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	OSArray *planes = onePlane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
+ 	s->planeCount = 0;
+-	if (planes != NULL) {
++	end = s->offset;
++	if (planes != NULL && planes->getCount() > 0) {
+ 		uint64_t next = s->offset;
+ 		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
+ 			return kIOReturnBadArgument;
+@@ -448,12 +487,36 @@
+ 		}
+ 		s->planeCount = planes->getCount();
+ 	}
++	if (bpe == 0) {
++		bpe = s->planeCount ? s->planes[0].bytesPerElement : sweet_default_bpe(s->pixelFormat);
++	}
++	s->bytesPerElement = (uint16_t)bpe;
++	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow", 0);
++	if (s->bytesPerRow == 0) {
++		s->bytesPerRow = s->planeCount ? s->planes[0].bytesPerRow
++		    : sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement);
++	}
++	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++		return kIOReturnBadArgument;
++	}
++	if (s->planeCount == 0) {
++		end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++	} else {
++		uint64_t pe = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++		if (pe > end) {
++			end = pe;
++		}
++	}
+ 
+ 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
+-	if (alloc < end) {
++	if (!wrapped) {
++		if (alloc < end) {
++			alloc = end;
++		}
++		alloc = round_page(alloc);
++	} else if (alloc == 0) {
+ 		alloc = end;
+ 	}
+-	alloc = round_page(alloc);
+ 	if (alloc == 0 || alloc > SWEET_SURFACE_MAX_ALLOC) {
+ 		return kIOReturnNoMemory;
+ 	}
+@@ -533,7 +596,9 @@
+ 	SweetSurface *heldSurface(uint32_t id);
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
++	IOReturn createWithProps(OSDictionary *props, uint32_t parentID, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
++	IOReturn wrapClientImage(IOExternalMethodArguments *args);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -724,9 +789,17 @@
+ 	s->retain();
+ 	ref->surface = s;
+ 	ref->count = 1;
+-	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
++	if (s->clientTask != NULL && s->clientTask == fTask) {
++		ref->data = NULL;
++	} else {
++		IOOptionBits opts = kIOMapAnywhere | s->mapCache | (s->clientReadOnly ? kIOMapReadOnly : 0);
++		ref->data = s->memory->createMappingInTask(fTask, 0, opts);
++		if (ref->data == NULL && !s->clientReadOnly) {
++			ref->data = s->memory->createMappingInTask(fTask, 0, opts | kIOMapReadOnly);
++		}
++	}
+ 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
+-	if (ref->data == NULL || ref->state == NULL) {
++	if (((s->clientTask == NULL || s->clientTask != fTask) && ref->data == NULL) || ref->state == NULL) {
+ 		ref->release();
+ 		return kIOReturnVMError;
+ 	}
+@@ -769,7 +842,7 @@
+ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ {
+ 	bzero(out, SWEET_SURFACE_RESULT_SIZE);
+-	put64(out, 0x00, ref->data->getAddress());
++	put64(out, 0x00, ref->data != NULL ? ref->data->getAddress() : s->clientAddress);
+ 	put64(out, 0x08, ref->state->getAddress());
+ 	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
+ 	put32(out, 0x18, s->id);
+@@ -879,22 +952,66 @@
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++	IOReturn r = createWithProps(props, args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0, args);
++	props->release();
++	return r;
++}
++
++IOReturn
++IOSurfaceRootUserClient::createWithProps(OSDictionary *props, uint32_t parentID, IOExternalMethodArguments *args)
++{
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
++	OSNumber *wrapped = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
+ 	SweetSurface *s = sweet_surface_alloc();
+ 	if (s == NULL) {
+-		props->release();
+ 		return kIOReturnNoMemory;
+ 	}
+-	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+-	ret = sweet_surface_layout(s, props);
++	s->parentID = parentID;
++	IOReturn ret = sweet_surface_layout(s, props, wrapped != NULL);
+ 	int slot = -1;
+-	if (ret == kIOReturnSuccess && strcmp(name, "backboardd") == 0) {
++	if (ret == kIOReturnSuccess && wrapped != NULL) {
++		uint64_t addr = wrapped->unsigned64BitValue();
++		uint64_t pageBase = trunc_page_64(addr);
++		uint32_t subOff = (uint32_t)(addr - pageBase);
++		uint64_t mapLen = round_page_64((uint64_t)subOff + s->allocSize);
++		if (addr == 0 || mapLen == 0 || mapLen > SWEET_SURFACE_MAX_ALLOC) {
++			ret = addr == 0 ? kIOReturnBadArgument : kIOReturnNoMemory;
++		} else {
++			IOMemoryDescriptor *mem = NULL;
++			IOReturn held = kIOReturnNoMemory;
++			bool ro = false;
++			for (unsigned attempt = 0; attempt < 2 && held != kIOReturnSuccess; attempt++) {
++				OSSafeReleaseNULL(mem);
++				ro = (attempt == 1);
++				mem = IOMemoryDescriptor::withAddressRange(pageBase, mapLen,
++				    ro ? kIODirectionOut : kIODirectionInOut, fTask);
++				held = mem != NULL ? mem->prepare() : kIOReturnNoMemory;
++			}
++			if (held != kIOReturnSuccess) {
++				OSSafeReleaseNULL(mem);
++				ret = kIOReturnVMError;
++			} else {
++				s->offset += subOff;
++				s->allocSize = (uint32_t)mapLen;
++				s->clientTask = fTask;
++				s->clientAddress = pageBase;
++				s->clientPrepared = true;
++				s->clientReadOnly = ro;
++				s->memory = mem;
++				s->mapCache = kIOMapDefaultCache;
++				s->kernelMapCache = kIOMapDefaultCache;
++				if (!sweet_surface_publish(s)) {
++					ret = kIOReturnNoResources;
++				}
++			}
++		}
++	} else if (ret == kIOReturnSuccess && strcmp(name, "backboardd") == 0) {
+ 		IOLockLock(sweet_surface_lock);
+ 		slot = sweet_surface_slot_take_locked(s);
+ 		IOLockUnlock(sweet_surface_lock);
+ 	}
+-	if (ret == kIOReturnSuccess && slot >= 0) {
++	if (ret == kIOReturnSuccess && wrapped == NULL && slot >= 0) {
+ 		/*
+ 		 * Galaxy S9: a framebuffer of backboardd's in a display slot, cached
+ 		 * for CoreAnimation's CPU renderer; SweetFramebuffer.cpp cleans the
+@@ -917,7 +1034,7 @@
+ 				ret = kIOReturnNoResources;
+ 			}
+ 		}
+-	} else if (ret == kIOReturnSuccess) {
++	} else if (ret == kIOReturnSuccess && wrapped == NULL) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+@@ -942,11 +1059,10 @@
+ 	}
+ 	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64 || slot >= 0) {
+ 		sweet_surface_creates_logged++;
+-		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u slot %d -> 0x%x\n",
+-		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
++		IOLog("SWEET SURF: %s %s id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u slot %d -> 0x%x\n",
++		    name, wrapped ? "wrap" : "create", s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+ 		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), slot, ret);
+ 	}
+-	props->release();
+ 	if (ret != kIOReturnSuccess) {
+ 		s->release();
+ 		return ret;
+@@ -957,6 +1073,49 @@
+ }
+ 
+ IOReturn
++IOSurfaceRootUserClient::wrapClientImage(IOExternalMethodArguments *args)
++{
++	struct {
++		uint64_t address;
++		uint32_t width, height, format, bytesPerElement, bytesPerRow, size;
++	} req;
++	if (args->structureInput == NULL || args->structureInputSize < sizeof(req)) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(&req, args->structureInput, sizeof(req));
++	if (req.address == 0 || req.size == 0) {
++		return kIOReturnBadArgument;
++	}
++	OSDictionary *props = OSDictionary::withCapacity(8);
++	OSNumber *addr = OSNumber::withNumber(req.address, 64);
++	if (props == NULL || addr == NULL) {
++		OSSafeReleaseNULL(addr);
++		OSSafeReleaseNULL(props);
++		return kIOReturnNoMemory;
++	}
++	props->setObject("IOSurfaceAddress", addr);
++	addr->release();
++	static const char * const keys[] = {
++		"IOSurfaceWidth", "IOSurfaceHeight", "IOSurfacePixelFormat",
++		"IOSurfaceBytesPerElement", "IOSurfaceBytesPerRow", "IOSurfaceAllocSize"
++	};
++	const uint32_t vals[] = {
++		req.width, req.height, req.format, req.bytesPerElement, req.bytesPerRow, req.size
++	};
++	IOReturn ret = kIOReturnSuccess;
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]) && ret == kIOReturnSuccess; i++) {
++		OSNumber *n = OSNumber::withNumber(vals[i], 32);
++		ret = (n != NULL && props->setObject(keys[i], n)) ? kIOReturnSuccess : kIOReturnNoMemory;
++		OSSafeReleaseNULL(n);
++	}
++	if (ret == kIOReturnSuccess) {
++		ret = createWithProps(props, 0, args);
++	}
++	props->release();
++	return ret;
++}
++
++IOReturn
+ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+     __unused void *reference)
+@@ -974,6 +1133,8 @@
+ 	}
+ 	case kSweetSurfaceCreate:
+ 		return create(args);
++	case kSweetSurfaceWrapClientImage:
++		return wrapClientImage(args);
+ 	case kSweetSurfaceLookup: {
+ 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+ 		IOReturn ret = kIOReturnNotFound;
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -49,6 +49,10 @@
+ 	int32_t                   slot;
+ 	uint64_t                  phys;
+ 	uint32_t                  dirtyY0, dirtyY1;
++	task_t                    clientTask;
++	uint64_t                  clientAddress;
++	bool                      clientPrepared;
++	bool                      clientReadOnly;
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
