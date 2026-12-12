@@ -1,0 +1,403 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 4e086c7..9fdd1f7 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -33,6 +33,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void sweet_touch_init(void);
++void sweet_touch_wake(void);
+ 
+ #define TOUCH_NORTH_PA   0x03900000u /* DT TLMM + NORTH (0x500000) */
+ #define TOUCH_NORTH_LEN  0x00081000u /* through GPIO128 */
+@@ -78,11 +79,20 @@ static const struct touch_bus pm_bus = {PM_SDA, PM_SCL};
+ 
+ static struct {
+ 	vm_offset_t gpio;
+-	bool started, probing;
++	bool started, probing, has_boot_status;
++	uint8_t boot_status;
+ 	uint32_t active;
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
+ } st;
+ static int touch_sleep_chan;
++static volatile UInt32 touch_ready, touch_wake_pending, touch_reset_req;
++static uint64_t sweet_touch_events, sweet_touch_errors, sweet_touch_recoveries;
++SYSCTL_QUAD(_kern, OID_AUTO, sweet_touch_events, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_touch_events,
++    "S9: sec_ts touch packets processed");
++SYSCTL_QUAD(_kern, OID_AUTO, sweet_touch_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_touch_errors,
++    "S9: sec_ts I2C/read errors");
++SYSCTL_QUAD(_kern, OID_AUTO, sweet_touch_recoveries, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_touch_recoveries,
++    "S9: sec_ts re-arm/recovery runs");
+ 
+ static uint32_t
+ touch_rd(vm_offset_t base, uint32_t off)
+@@ -362,55 +372,147 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ }
+ 
+ /* One sec_ts event: coordinates are 12-bit, 0..4095 over the whole panel. */
+-static void
++static bool
+ sects_event(const uint8_t *e, uint32_t *mask, int *xs, int *ys)
+ {
++	static uint32_t status_logged;
+ 	unsigned eid = e[0] & 3u, tid = (e[0] >> 2) & 0xfu, action = (e[0] >> 6) & 3u;
+ 	if (eid != 0 || tid == 0 || tid > TOUCH_MAX) {
+-		return; /* status / gesture events, or no finger */
++		if (eid != 0 && status_logged < 24) {
++			status_logged++;
++			printf("SWEET TOUCH: status event %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++		}
++		return false; /* status / gesture events, or no finger */
+ 	}
+ 	unsigned id = tid - 1u;
+ 	int x = ((int)e[1] << 4) | (e[3] >> 4);
+ 	int y = ((int)e[2] << 4) | (e[3] & 0xfu);
+ 	if (action == 3u) {
+ 		*mask &= ~(1u << id);
+-		return;
++		return true;
+ 	}
+ 	/* Into the caller's copy: touch_report compares it with st to send moves. */
+ 	xs[id] = x * SECTS_PANEL_W / SECTS_MAX_COORD;
+ 	ys[id] = y * SECTS_PANEL_H / SECTS_MAX_COORD;
+ 	*mask |= 1u << id;
++	return true;
+ }
+ 
+ /* Like sec_ts_read_event: one event, then up to a burst of what is left. */
+ static int
+-touch_sects(void)
++touch_sects(bool *had_coord)
+ {
+ 	uint8_t buf[SECTS_BURST * SECTS_EVENT_LEN];
+ 	int xs[TOUCH_MAX], ys[TOUCH_MAX];
+ 	uint32_t mask = st.active;
++	bool coord = false;
+ 	for (unsigned i = 0; i < TOUCH_MAX; ++i) {
+ 		xs[i] = st.x[i];
+ 		ys[i] = st.y[i];
+ 	}
+ 	int err = touch_read(SECTS_ONE_EVENT, buf, SECTS_EVENT_LEN);
+ 	if (err) {
++		*had_coord = false;
+ 		return err;
+ 	}
++	OSIncrementAtomic64((volatile SInt64 *)&sweet_touch_events);
+ 	unsigned left = buf[7] & 0x3fu;
+-	sects_event(buf, &mask, xs, ys);
++	if (sects_event(buf, &mask, xs, ys)) {
++		coord = true;
++	}
+ 	if (left) {
+ 		/* More than a burst stays queued; the IRQ line stays down for it. */
+ 		unsigned n = left > SECTS_BURST ? SECTS_BURST : left;
+ 		err = touch_read(SECTS_ALL_EVENT, buf, n * SECTS_EVENT_LEN);
+ 		for (unsigned i = 0; !err && i < n; ++i) {
+-			sects_event(buf + i * SECTS_EVENT_LEN, &mask, xs, ys);
++			OSIncrementAtomic64((volatile SInt64 *)&sweet_touch_events);
++			if (sects_event(buf + i * SECTS_EVENT_LEN, &mask, xs, ys)) {
++				coord = true;
++			}
+ 		}
+ 	}
+ 	touch_report(mask, xs, ys);
++	*had_coord = coord;
+ 	return err;
+ }
+ 
++static void
++touch_bus_unstick(const struct touch_bus *b)
++{
++	bb_init(b);
++	if (touch_level(b->sda) && touch_level(b->scl)) {
++		return;
++	}
++	for (int i = 0; i < 9 && !touch_level(b->sda); i++) {
++		bb_line(b->scl, false);
++		delay(5);
++		if (!bb_scl_high(b)) {
++			break;
++		}
++	}
++	bb_stop(b);
++	bb_init(b);
++}
++
++static bool
++sects_arm(bool full_power, bool log_id)
++{
++	const uint8_t func[2] = {SECTS_FUNC_TOUCH, 0};
++	uint8_t status = 0, id[3] = {0, 0, 0};
++
++	if (st.active != 0) {
++		touch_report(0, st.x, st.y);
++	}
++	if (full_power) {
++		if (!touch_power()) {
++			return false;
++		}
++		touch_wait(200); /* sec_ts boot after power check / re-enable */
++		touch_bus_unstick(&ts_bus);
++		printf("SWEET TOUCH: lines sda=%u scl=%u irq=%u\n",
++		    touch_level(TS_SDA), touch_level(TS_SCL), touch_level(TS_IRQ));
++		if (!touch_level(TS_SDA) || !touch_level(TS_SCL)) {
++			printf("SWEET TOUCH: touch bus held low; stopping\n");
++			return false;
++		}
++	}
++	st.probing = log_id;
++	int e1 = touch_read(SECTS_BOOT_STATUS, &status, 1);
++	int e2 = log_id ? touch_read(SECTS_DEVICE_ID, id, sizeof(id)) : 0;
++	st.probing = false;
++	if (log_id) {
++		printf("SWEET TOUCH: sec_ts 0x48 boot=%#x/%d id=%02x%02x%02x/%d\n",
++		    status, e1, id[0], id[1], id[2], e2);
++	}
++	if (e1 == 0) {
++		st.boot_status = status;
++		st.has_boot_status = true;
++	}
++	if (e1 || (log_id && e2)) {
++		if (log_id) {
++			printf("SWEET TOUCH: sec_ts not answering; stopping\n");
++		}
++		return false;
++	}
++	if (sects_cmd(SECTS_CLEAR_STACK, NULL, 0) || sects_cmd(SECTS_SETFUNC, func, 2) ||
++	    sects_cmd(SECTS_SENSE_ON, NULL, 0)) {
++		printf("SWEET TOUCH: sec_ts start failed; stopping\n");
++		return false;
++	}
++	return true;
++}
++
++static void
++sects_recover(const char *why)
++{
++	OSIncrementAtomic64((volatile SInt64 *)&sweet_touch_recoveries);
++	printf("SWEET TOUCH: recovering (%s)\n", why);
++	if (!sects_arm(false, false)) {
++		(void)sects_arm(true, true);
++	}
++}
++
+ extern int sweet_bind_current_thread(int cpu);       /* osfmk/kern/sched_prim.c */
+ extern void thread_set_thread_name(thread_t th, const char *name);     /* osfmk/kern/thread.c */
+ 
+@@ -432,32 +534,7 @@ touch_thread(void *arg, wait_result_t result)
+ 		printf("SWEET TOUCH: TLMM mapping failed\n");
+ 		goto out;
+ 	}
+-	if (!touch_power()) {
+-		goto out;
+-	}
+-	touch_wait(200); /* sec_ts boot after power on */
+-	bb_init(&ts_bus);
+-	printf("SWEET TOUCH: lines sda=%u scl=%u irq=%u\n",
+-	    touch_level(TS_SDA), touch_level(TS_SCL), touch_level(TS_IRQ));
+-	if (!touch_level(TS_SDA) || !touch_level(TS_SCL)) {
+-		printf("SWEET TOUCH: touch bus held low; stopping\n");
+-		goto out;
+-	}
+-	uint8_t status = 0, id[3] = {0, 0, 0};
+-	const uint8_t func[2] = {SECTS_FUNC_TOUCH, 0};
+-	st.probing = true;
+-	int e1 = touch_read(SECTS_BOOT_STATUS, &status, 1);
+-	int e2 = touch_read(SECTS_DEVICE_ID, id, sizeof(id));
+-	st.probing = false;
+-	printf("SWEET TOUCH: sec_ts 0x48 boot=%#x/%d id=%02x%02x%02x/%d\n",
+-	    status, e1, id[0], id[1], id[2], e2);
+-	if (e1 || e2) {
+-		printf("SWEET TOUCH: sec_ts not answering; stopping\n");
+-		goto out;
+-	}
+-	if (sects_cmd(SECTS_CLEAR_STACK, NULL, 0) || sects_cmd(SECTS_SETFUNC, func, 2) ||
+-	    sects_cmd(SECTS_SENSE_ON, NULL, 0)) {
+-		printf("SWEET TOUCH: sec_ts start failed; stopping\n");
++	if (!sects_arm(true, true)) {
+ 		goto out;
+ 	}
+ 	printf("SWEET TOUCH: sec_ts sensing, 1440x2960, read while IRQ low, poll=5ms\n");
+@@ -468,19 +545,62 @@ touch_thread(void *arg, wait_result_t result)
+ 	 * core does the job: bind to cpu 1 (A55), if it is up.
+ 	 */
+ 	printf("SWEET TOUCH: bound to cpu %d\n", sweet_bind_current_thread(1));
+-	unsigned errors = 0;
++	OSCompareAndSwap(0, 1, &touch_ready);
++	unsigned errors = 0, stuck_irq = 0, idle_ticks = 0;
+ 	for (;;) {
++		if (OSCompareAndSwap(1, 0, &touch_reset_req)) {
++			sects_recover("sysctl");
++			errors = stuck_irq = idle_ticks = 0;
++		} else if (OSCompareAndSwap(1, 0, &touch_wake_pending)) {
++			const uint8_t func[2] = {SECTS_FUNC_TOUCH, 0};
++			if (st.active != 0) {
++				touch_report(0, st.x, st.y);
++			}
++			uint8_t bs = 0;
++			bool ok = touch_power() && touch_level(TS_SDA) && touch_level(TS_SCL) &&
++			    touch_read(SECTS_BOOT_STATUS, &bs, 1) == 0 &&
++			    (!st.has_boot_status || bs == st.boot_status) &&
++			    sects_cmd(SECTS_SETFUNC, func, 2) == 0 &&
++			    sects_cmd(SECTS_SENSE_ON, NULL, 0) == 0;
++			if (!ok) {
++				sects_recover("display wake");
++			}
++			errors = stuck_irq = idle_ticks = 0;
++		}
+ 		if (!touch_level(TS_IRQ)) {
+-			int err = touch_sects();
++			bool coord = false;
++			int err = touch_sects(&coord);
++			idle_ticks = 0;
+ 			if (err) {
++				OSIncrementAtomic64((volatile SInt64 *)&sweet_touch_errors);
+ 				if ((errors++ % 100u) == 0) {
+ 					printf("SWEET TOUCH: report err=%d\n", err);
+ 				}
+-				if (errors == 10) {
+-					touch_report(0, st.x, st.y); /* release after persistent bad reads */
++				if (errors >= 10) {
++					sects_recover("i2c errors");
++					errors = stuck_irq = 0;
++					touch_wait(200);
+ 				}
+ 			} else {
+ 				errors = 0;
++				if (coord) {
++					stuck_irq = 0;
++				} else if (++stuck_irq >= 400) {
++					sects_recover("irq stuck low");
++					stuck_irq = 0;
++					touch_wait(200);
++				}
++			}
++		} else {
++			stuck_irq = 0;
++			if (st.active == 0 && ++idle_ticks >= 1000) {
++				uint8_t bs = 0;
++				idle_ticks = 0;
++				if (touch_read(SECTS_BOOT_STATUS, &bs, 1) != 0 ||
++				    (st.has_boot_status && bs != st.boot_status)) {
++					sects_recover("idle status");
++					errors = 0;
++				}
+ 			}
+ 		}
+ 		touch_wait(5);
+@@ -643,6 +763,34 @@ extern int sweet_idle_flush;    /* osfmk/arm64/cpu.c */
+ SYSCTL_INT(_kern, OID_AUTO, sweet_idle_flush, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_idle_flush, 0,
+     "S9: 1 = clean and invalidate the L1 data cache before every idle WFI (stock), 0 = keep it (default)");
+ 
++static int
++sysctl_sweet_touch_reset SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = 0, changed = 0;
++	int err = sysctl_io_number(req, 0, sizeof(v), &v, &changed);
++	if (err || !changed) {
++		return err;
++	}
++	if (v != 0 && touch_ready != 0) {
++		OSCompareAndSwap(0, 1, &touch_reset_req);
++		thread_wakeup(&touch_sleep_chan);
++	}
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_touch_reset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_touch_reset, "I", "S9: write 1 to re-arm sec_ts touchscreen");
++
++void
++sweet_touch_wake(void)
++{
++	if (touch_ready != 0) {
++		OSCompareAndSwap(0, 1, &touch_wake_pending);
++		thread_wakeup(&touch_sleep_chan);
++	}
++}
++
+ void
+ sweet_touch_init(void)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0fb835b..37482cf 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -58,6 +58,7 @@ extern "C" void thread_set_thread_name(thread_t th, const char *name);  /* osfmk
+ extern "C" bool sweet_adreno_ready(void);
+ extern "C" bool sweet_adreno_done(uint32_t fence);
+ extern "C" bool sweet_adreno_wait_for_display(uint32_t fence, uint64_t ms);
++extern "C" void sweet_touch_wake(void);
+ 
+ /*
+  * Galaxy S9: the framebuffer's own threads (the present work loop: cache
+@@ -745,7 +746,7 @@ AppleCLCD::presentPending(void)
+ 			zs->release();
+ 			fFlipsWin++;
+ 			OSIncrementAtomic64((volatile SInt64 *)&sweetfb_flips);
+-		} else if (!fZCActive || (get32(rec, 0x104) & 0xf) != 0) {
++		} else if ((get32(rec, 0x104) & 0xf) != 0) {
+ 			/*
+ 			 * CPU copy, of the changed rows only (all of them when the panel
+ 			 * memory is behind: zero-copy showed the frames meanwhile). A swap
+@@ -1407,13 +1408,17 @@ AppleCLCD::setPower(bool off)
+ 	if (changed) {
+ 		fPowerOff = off;
+ 		fFadeStep = 0;
+-		fDirty = true;
+-		fDirtyAll = true;
++		if (!off && get32(fPending, 0x50) != 0) {
++			fDirty = true;
++			fDirtyAll = true;
++		}
+ 		fPresentedID = fEndedID;        /* nothing pending is waited for across the change */
+ 	}
+ 	IOLockUnlock(fLock);
+ 	if (changed && off) {
+ 		blank();
++	} else if (changed && !off) {
++		sweet_touch_wake();
+ 	}
+ }
+ 
+@@ -1421,6 +1426,7 @@ AppleCLCD::setPower(bool off)
+ void
+ AppleCLCD::blank(void)
+ {
++	bool stopped = false;
+ 	IOLockLock(fShowLock);
+ 	if (fZCActive) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+@@ -1430,8 +1436,16 @@ AppleCLCD::blank(void)
+ 		cleanRows();
+ 		zeroCopyStop();
+ 		fPanelStale = true;
++		stopped = true;
+ 	}
+ 	IOLockUnlock(fShowLock);
++	if (stopped) {
++		IOLockLock(fLock);
++		if (fPowerOff) {
++			fFadeStep = 7;  /* fPixels is already black; skip vsync fade loop */
++		}
++		IOLockUnlock(fLock);
++	}
+ }
+ 
+ bool
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 68762cb..156c0f3 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -80,7 +80,7 @@ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+  * Galaxy S9: count physically contiguous display slots of slotSize bytes at
+  * phys for backboardd's width x height pixelFormat framebuffers (no planes).
+  */
+-#define SWEET_SURFACE_MAX_SLOTS         4
++#define SWEET_SURFACE_MAX_SLOTS         8
+ void sweet_surface_set_display_slots(const uint64_t *phys, IOBufferMemoryDescriptor * const *mems,
+     uint64_t slotSize, uint32_t count, uint32_t width, uint32_t height, uint32_t pixelFormat,
+     IOOptionBits cacheMode);
