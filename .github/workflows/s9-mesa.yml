@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install build tools
         run: |
-          brew install meson ninja bison flex
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install meson ninja bison flex
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
       - name: Cache Mesa source tarball
