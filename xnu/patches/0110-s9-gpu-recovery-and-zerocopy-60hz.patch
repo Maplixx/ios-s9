@@ -387,7 +387,7 @@ index 65f62df..467d367 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index e16172f..788c5c2 100644
+index e16172f..161b577 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -55,6 +55,9 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -436,7 +436,8 @@ index e16172f..788c5c2 100644
 +	PE_parse_boot_argn("gpu_a630_shim", &gpuShim, sizeof(gpuShim));
  	sweetfb_zerocopy = zc;
  	if (!fVsync60 && fScale && zeroCopyInit()) {
- 		uint32_t bpr = (fLogicalW * 4 + 63) & ~63U;     /* SweetSurface's row alignment */
+-		uint32_t bpr = (fLogicalW * 4 + 63) & ~63U;     /* SweetSurface's row alignment */
++		uint32_t bpr = (fLogicalW * 4 + 511) & ~511U;   /* covers 4544 and 4608 row strides */
  		uint64_t slotSize = round_page((uint64_t)bpr * fLogicalH);
 -		uint64_t base = fPhys + S9_FBCON_SIZE;
 -		uint32_t count = (uint32_t)((S9_SPLASH_END - base) / slotSize);
@@ -521,7 +522,48 @@ index e16172f..788c5c2 100644
  		uintptr_t src = s->kernelAddress();
  		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
  		if (w <= 0 || h <= 0) {
-@@ -1195,7 +1253,7 @@ AppleCLCD::zeroCopySurface(const uint8_t *rec)
+@@ -1076,7 +1134,7 @@ bool
+ AppleCLCD::zeroCopyInit(void)
+ {
+ 	uint32_t half = fWidth / 2;
+-	bool ok = fPhys == S9_SPLASH_PA && fWidth == 1440 && fHeight == 2960 && (fLogicalW & 1) == 0;
++	bool ok = fPhys == S9_SPLASH_PA && fWidth == 1440 && fHeight == 2960 && fLogicalW >= 2;
+ 
+ 	if (ok) {
+ 		fMdss = ml_io_map(S9_MDSS_PA, S9_MDSS_LEN);
+@@ -1122,13 +1180,17 @@ AppleCLCD::zeroCopyInit(void)
+ void
+ AppleCLCD::zeroCopyStart(void)
+ {
+-	uint32_t src = (fLogicalH << 16) | fZCHalf;
+-	uint32_t stx = (uint32_t)(((uint64_t)fZCHalf << 21) / fZCOutW);
++	uint32_t w0 = fZCHalf;
++	uint32_t w1 = fLogicalW - w0;
+ 	uint32_t sty = (uint32_t)(((uint64_t)fLogicalH << 21) / fZCOutH);
++	uint32_t stx0 = (uint32_t)(((uint64_t)w0 << 21) / fZCOutW);
+ 
+ 	for (uint32_t p = 0; p < 2; p++) {
++		uint32_t wp = p ? w1 : w0;
++		uint32_t src = (fLogicalH << 16) | wp;
++		uint32_t stx = (uint32_t)(((uint64_t)wp << 21) / fZCOutW);
+ 		vm_offset_t b = fMdss + S9_VIG(p), q = b + QS;
+-		s9_wr(b + SSPP_SRC_XY, p ? fZCHalf : 0);
++		s9_wr(b + SSPP_SRC_XY, p ? w0 : 0);
+ 		s9_wr(b + SSPP_SRC_SIZE, src);
+ 		s9_wr(b + SSPP_DECIMATION, 0);
+ 		for (uint32_t c = 0; c < 3; c++) {
+@@ -1153,8 +1215,8 @@ AppleCLCD::zeroCopyStart(void)
+ 	}
+ 	fZCActive = true;
+ 	fPanelStale = true;
+-	IOLog("SWEET FB: zero-copy on: canvas halves %ux%u -> %ux%u, step 0x%x/0x%x\n",
+-	    fZCHalf, fLogicalH, fZCOutW, fZCOutH, stx, sty);
++	IOLog("SWEET FB: zero-copy on: canvas halves %u+%ux%u -> %ux%u, step 0x%x/0x%x\n",
++	    w0, w1, fLogicalH, fZCOutW, fZCOutH, stx0, sty);
+ }
+ 
+ /* The pipes back on the panel memory as ABL left them (CPU copies). fShowLock held. */
+@@ -1195,7 +1257,7 @@ AppleCLCD::zeroCopySurface(const uint8_t *rec)
  	}
  	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54));
  	if (s != NULL && (s->slot < 0 || s->width != fLogicalW || s->height != fLogicalH ||
@@ -530,7 +572,7 @@ index e16172f..788c5c2 100644
  		OSSafeReleaseNULL(s);
  	}
  	return s;
-@@ -1217,7 +1275,7 @@ AppleCLCD::flip(SweetSurface *s, uint32_t id)
+@@ -1217,7 +1279,7 @@ AppleCLCD::flip(SweetSurface *s, uint32_t id)
  		y1 = s->height;
  		dirty = true;
  	}
