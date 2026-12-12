@@ -699,11 +699,23 @@ surface_shared(struct eagl *e, struct image *image)
  */
 #define STILL_LOOKS     120
 #define STILL_EVERY     8
+static uint32_t
+safe_surface_seed(IOSurfaceRef surface)
+{
+	if (surface == NULL || IOSurfaceGetID(surface) == 0) {
+		return 0;
+	}
+	return IOSurfaceGetSeed(surface);
+}
+
 static int still_seldom = 1;                    /* boot-arg glstill=0: every surface looked at every frame (for comparing) */
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
 	IOSurfaceRef surface = image->surface;
+	if (surface == NULL || IOSurfaceGetID(surface) == 0) {
+		return false;
+	}
 	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
 	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
@@ -805,7 +817,7 @@ surface_to_texture(struct eagl *e, struct image *image)
 	}
 	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
 	free(flipped);
-	image->seed = IOSurfaceGetSeed(surface);
+	image->seed = safe_surface_seed(surface);
 	e->uploads++;
 	e->upload_bytes += row * (size_t)image->height;
 }
@@ -1180,7 +1192,7 @@ frame_begin(struct eagl *e)
 	for (unsigned i = 0; i < e->image_count; i++) {
 		struct image *image = &e->images[i];
 
-		if (image->target || image->shared || IOSurfaceGetSeed(image->surface) == image->seed) {
+		if (image->target || image->shared || safe_surface_seed(image->surface) == image->seed) {
 			continue;
 		}
 		if (!rebound) {
@@ -1387,7 +1399,7 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 		e->bound[e->unit] = texture;
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL && !image->shared &&
-	    (!image->target ? IOSurfaceGetSeed(image->surface) != image->seed || surface_changed(e, image) :
+	    (!image->target ? safe_surface_seed(image->surface) != image->seed || surface_changed(e, image) :
 	    image->wrapped && !image->painted && surface_changed(e, image))) {
 		surface_to_texture(e, image);
 	}
@@ -4096,6 +4108,15 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 	eagl_enter(e, 0);
 	clear_now(e);
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+	if (IOSurfaceGetID(surface) == 0 && IOSurfaceGetWidth(surface) == 0) {
+		static unsigned unbacked;
+		if (unbacked++ < 8) {
+			say("hakios-gl: -texImageIOSurface: unbacked surface (id=0, 0x0) for texture %d (%d x %d), skipping\n",
+			    texture, width, height);
+		}
+		eagl_leave(e, 0x970);
+		return NO;
+	}
 	if (target != GL_TEXTURE_2D || texture == 0 || (image = image_new(e, (GLuint)texture, surface)) == NULL) {
 		say("hakios-gl: -texImageIOSurface: target %#lx, texture %d: not done\n", target, texture);
 		return NO;
