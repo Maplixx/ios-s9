@@ -1,0 +1,939 @@
+diff --git a/bsd/dev/sweet_adreno.c b/bsd/dev/sweet_adreno.c
+index 65f62df..467d367 100644
+--- a/bsd/dev/sweet_adreno.c
++++ b/bsd/dev/sweet_adreno.c
+@@ -13,6 +13,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
+@@ -34,14 +35,18 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ #define GPU3D_PHYS                  0x05000000UL
+ #define GPU_WORD(w)                 ((uint32_t)(w) << 2)
+-#define RBBM_STATUS                 GPU_WORD(0x0210)
++#define RBBM_SW_RESET_CMD           GPU_WORD(0x0043)
+ #define RBBM_INT_0_STATUS           GPU_WORD(0x0201)
++#define RBBM_STATUS                 GPU_WORD(0x0210)
++#define CP_RB_BASE                  GPU_WORD(0x0800)
++#define CP_RB_CNTL                  GPU_WORD(0x0802)
+ #define CP_RB_RPTR                  GPU_WORD(0x0806)
+ #define CP_RB_WPTR                  GPU_WORD(0x0807)
+ #define CP_SQE_CNTL                 GPU_WORD(0x0808)
+ #define CP_HW_FAULT                 GPU_WORD(0x0821)
+ #define CP_INTERRUPT_STATUS         GPU_WORD(0x0823)
+ #define CP_PROTECT_STATUS           GPU_WORD(0x0824)
++#define CP_SQE_INSTR_BASE           GPU_WORD(0x0830)
+ #define CP_SCRATCH_REG2             0x0885U
+ #define CP_IB1_BASE                 GPU_WORD(0x0928)
+ #define CP_IB1_REM_SIZE             GPU_WORD(0x092a)
+@@ -49,6 +54,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define CP_IB2_REM_SIZE             GPU_WORD(0x092d)
+ #define CP_ALWAYS_ON_COUNTER        0x0980U
+ 
++#define CP_INT_ERROR_MASK           0xf7U
++#define RBBM_INT_ERROR_MASK         0x004002c2U
++#define SMMU_CB_FAULT_MASK          0x3feU
++
+ #define CP_WAIT_FOR_IDLE            0x26U
+ #define CP_REG_TO_MEM               0x3eU
+ #define CP_INDIRECT_BUFFER          0x3fU
+@@ -113,11 +122,19 @@ static bool adreno_ready_flag;
+ static vm_offset_t gpucc_va, gpu3d_va, smmu_va, ring_va, scratch_va;
+ static uint32_t cb_ctx_off;
+ static uint32_t ring_words, ring_mask, ring_at;
++static uint32_t saved_rb_lo, saved_rb_hi, saved_rb_cntl, saved_sqe_lo, saved_sqe_hi;
+ static uint32_t gpu_fence, gpu_timed, gpu_timed_count;
+ static uint64_t gpu_ticks;
+ static uint32_t gpu_timed_by[7];
++static uint64_t gpu_recoveries;
++static int gpu_exact = 1;
+ uint32_t sweet_gpu_log = 0;
+ 
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_exact, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_exact, 0,
++    "S9: emit CP_WAIT_FOR_IDLE before each fence write");
++SYSCTL_QUAD(_kern, OID_AUTO, sweet_gpu_recoveries, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_recoveries,
++    "S9: Adreno CP/RBBM fault recoveries");
++
+ static struct {
+ 	uint64_t start, size;
+ } gpu_free[1024];
+@@ -379,6 +396,11 @@ sweet_adreno_init(void)
+ 		((volatile uint32_t *)(scratch_va + GPU_TIMES_AT))[zi] = 0;
+ 	}
+ 
++	saved_rb_lo = rd32(gpu3d_va, CP_RB_BASE);
++	saved_rb_hi = rd32(gpu3d_va, CP_RB_BASE + 4U);
++	saved_rb_cntl = rd32(gpu3d_va, CP_RB_CNTL);
++	saved_sqe_lo = rd32(gpu3d_va, CP_SQE_INSTR_BASE);
++	saved_sqe_hi = rd32(gpu3d_va, CP_SQE_INSTR_BASE + 4U);
+ 	gpu_free[0].start = GPU_ADDRESSES_START;
+ 	gpu_free[0].size = GPU_ADDRESSES_SIZE;
+ 	gpu_free_count = 1;
+@@ -607,22 +629,79 @@ sweet_adreno_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7
+ 	gpu_timed_count = 0;
+ }
+ 
++static inline uint32_t
++odd_parity(uint32_t v);
++
++bool sweet_adreno_faulted(void);
++bool sweet_adreno_recover(const char *why);
++
++bool
++sweet_adreno_faulted(void)
++{
++	if (!adreno_ready_flag || !gpu3d_va || !smmu_va) {
++		return false;
++	}
++	uint32_t cp_int = rd32(gpu3d_va, CP_INTERRUPT_STATUS);
++	uint32_t rbbm_int = rd32(gpu3d_va, RBBM_INT_0_STATUS);
++	uint32_t fsr = rd32(smmu_va, cb_ctx_off + SMMU_CB_FSR);
++	return (cp_int & CP_INT_ERROR_MASK) != 0 ||
++	    (rbbm_int & RBBM_INT_ERROR_MASK) != 0 ||
++	    (fsr & SMMU_CB_FAULT_MASK) != 0;
++}
++
++bool
++sweet_adreno_wait_for_display(uint32_t fence, uint64_t ms)
++{
++	if (!adreno_ready_flag || fence == 0) {
++		return true;
++	}
++	uint64_t began = mach_absolute_time(), limit;
++	nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &limit);
++	for (;;) {
++		if (sweet_adreno_done(fence)) {
++			return true;
++		}
++		if (!adreno_ready_flag || sweet_adreno_faulted() ||
++		    mach_absolute_time() - began >= limit) {
++			return false;
++		}
++		delay_for_interval(200, NSEC_PER_USEC);
++	}
++}
++
+ uint32_t
+ sweet_adreno_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+-	if (!adreno_ready_flag) {
++	if (!adreno_ready_flag || count == 0) {
++		return 0;
++	}
++	if (sweet_adreno_faulted() && !sweet_adreno_recover("fault before submit")) {
+ 		return 0;
+ 	}
+ 	uint32_t wanted = 26U + 4U * count;
+ 	uint32_t room = 0;
++	bool recovered = false;
+ 	for (int i = 0; i < 20000; i++) {
+ 		uint32_t rptr = rd32(gpu3d_va, CP_RB_RPTR);
+ 		room = (rptr + ring_words - ring_at - 1U) % ring_words;
+ 		if (room >= wanted) {
+ 			break;
+ 		}
++		if (!recovered && ((i & 15) == 15) && sweet_adreno_faulted()) {
++			recovered = true;
++			if (!sweet_adreno_recover("fault during ring wait")) {
++				return 0;
++			}
++			continue;
++		}
+ 		delay_for_interval(100, NSEC_PER_USEC);
+ 	}
++	if (room < wanted && !recovered) {
++		if (sweet_adreno_recover("ring full timeout")) {
++			uint32_t rptr = rd32(gpu3d_va, CP_RB_RPTR);
++			room = (rptr + ring_words - ring_at - 1U) % ring_words;
++		}
++	}
+ 	if (room < wanted) {
+ 		return 0;
+ 	}
+@@ -641,7 +720,9 @@ sweet_adreno_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+ 		ring_push((uint32_t)(addresses[i] >> 32));
+ 		ring_push(words[i]);
+ 	}
+-	ring_type7(CP_WAIT_FOR_IDLE, 0U);
++	if (gpu_exact) {
++		ring_type7(CP_WAIT_FOR_IDLE, 0U);
++	}
+ 	ring_time(gpu_fence, 1U);
+ 	ring_type4(CP_SCRATCH_REG2, gpu_fence);
+ 	ring_type7(CP_EVENT_WRITE, 4U);
+@@ -657,14 +738,28 @@ sweet_adreno_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
+ }
+ 
+ void
+-sweet_adreno_report(const char *why)
++sweet_adreno_report_ex(const char *why, uint64_t *far_out, uint64_t *ib1_out, uint64_t *ib2_out)
+ {
+ 	uint32_t done = scratch_va ? *(volatile uint32_t *)(scratch_va + GPU_FENCE_AT) : 0;
+ 	uint32_t fsr = smmu_va ? rd32(smmu_va, cb_ctx_off + SMMU_CB_FSR) : 0;
++	uint32_t fsynr0 = smmu_va ? rd32(smmu_va, cb_ctx_off + SMMU_CB_FSYNR0) : 0;
+ 	uint64_t far = smmu_va ?
+ 	    ((uint64_t)rd32(smmu_va, cb_ctx_off + SMMU_CB_FAR + 4U) << 32 |
+ 	     rd32(smmu_va, cb_ctx_off + SMMU_CB_FAR)) : 0;
+-	printf("SWEET GPU: %s fence=%u done=%u rptr=0x%x wptr=0x%x rbbm=0x%x int0=0x%x fault=0x%x cp_int=0x%x prot=0x%x cb1_fsr=0x%x cb1_far=0x%llx\n",
++	uint64_t ib1 = gpu3d_va ?
++	    ((uint64_t)rd32(gpu3d_va, CP_IB1_BASE + 4U) << 32 | rd32(gpu3d_va, CP_IB1_BASE)) : 0;
++	uint64_t ib2 = gpu3d_va ?
++	    ((uint64_t)rd32(gpu3d_va, CP_IB2_BASE + 4U) << 32 | rd32(gpu3d_va, CP_IB2_BASE)) : 0;
++	if (far_out != NULL) {
++		*far_out = (fsr & SMMU_CB_FAULT_MASK) ? far : 0;
++	}
++	if (ib1_out != NULL) {
++		*ib1_out = ib1;
++	}
++	if (ib2_out != NULL) {
++		*ib2_out = ib2;
++	}
++	printf("SWEET GPU: %s fence=%u done=%u rptr=0x%x wptr=0x%x rbbm=0x%x int0=0x%x fault=0x%x cp_int=0x%x prot=0x%x cb1_fsr=0x%x fsynr0=0x%x cb1_far=0x%llx\n",
+ 	    why, gpu_fence, done,
+ 	    gpu3d_va ? rd32(gpu3d_va, CP_RB_RPTR) : 0,
+ 	    ring_at,
+@@ -673,16 +768,184 @@ sweet_adreno_report(const char *why)
+ 	    gpu3d_va ? rd32(gpu3d_va, CP_HW_FAULT) : 0,
+ 	    gpu3d_va ? rd32(gpu3d_va, CP_INTERRUPT_STATUS) : 0,
+ 	    gpu3d_va ? rd32(gpu3d_va, CP_PROTECT_STATUS) : 0,
+-	    fsr, (unsigned long long)far);
++	    fsr, fsynr0, (unsigned long long)far);
+ 	if (gpu3d_va) {
+ 		printf("SWEET GPU: ib1=0x%llx rem=%u ib2=0x%llx rem=%u\n",
+-		    (unsigned long long)((uint64_t)rd32(gpu3d_va, CP_IB1_BASE + 4U) << 32 | rd32(gpu3d_va, CP_IB1_BASE)),
+-		    rd32(gpu3d_va, CP_IB1_REM_SIZE),
+-		    (unsigned long long)((uint64_t)rd32(gpu3d_va, CP_IB2_BASE + 4U) << 32 | rd32(gpu3d_va, CP_IB2_BASE)),
+-		    rd32(gpu3d_va, CP_IB2_REM_SIZE));
++		    (unsigned long long)ib1, rd32(gpu3d_va, CP_IB1_REM_SIZE),
++		    (unsigned long long)ib2, rd32(gpu3d_va, CP_IB2_REM_SIZE));
+ 	}
+ 	if (smmu_va && (fsr & ~0x400U)) {
+ 		wr32(smmu_va, cb_ctx_off + SMMU_CB_FSR, SMMU_FSR_ALL);
+ 	}
+ }
++
++void
++sweet_adreno_report(const char *why)
++{
++	sweet_adreno_report_ex(why, NULL, NULL, NULL);
++}
++
++#define A630_PROTECT_RDONLY(r, l) ((((uint32_t)(l) & 0x3fffU) << 18) | ((uint32_t)(r) & 0x3ffffU))
++#define A630_PROTECT_NORDWR(r, l) ((1U << 31) | A630_PROTECT_RDONLY((r), (l)))
++
++bool
++sweet_adreno_recover(const char *why)
++{
++	static const uint16_t addr_modes[] = {
++		0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05,
++		0xa601, 0x9601, 0x0e00, 0xae01, 0xb601, 0xf810
++	};
++	static const uint32_t a630_protect[32] = {
++		A630_PROTECT_RDONLY(0x00000, 0x04ff),
++		A630_PROTECT_RDONLY(0x00501, 0x0005),
++		A630_PROTECT_RDONLY(0x0050b, 0x02f4),
++		A630_PROTECT_NORDWR(0x0050e, 0x0000),
++		A630_PROTECT_NORDWR(0x00510, 0x0000),
++		A630_PROTECT_NORDWR(0x00534, 0x0000),
++		A630_PROTECT_NORDWR(0x00800, 0x0082),
++		A630_PROTECT_NORDWR(0x008a0, 0x0008),
++		A630_PROTECT_NORDWR(0x008ab, 0x0024),
++		A630_PROTECT_RDONLY(0x008de, 0x00ae),
++		A630_PROTECT_NORDWR(0x00900, 0x004d),
++		A630_PROTECT_NORDWR(0x0098d, 0x0272),
++		A630_PROTECT_NORDWR(0x00e00, 0x0001),
++		A630_PROTECT_NORDWR(0x00e03, 0x000c),
++		A630_PROTECT_NORDWR(0x03c00, 0x00c3),
++		A630_PROTECT_RDONLY(0x03cc4, 0x1fff),
++		A630_PROTECT_NORDWR(0x08630, 0x01cf),
++		A630_PROTECT_NORDWR(0x08e00, 0x0000),
++		A630_PROTECT_NORDWR(0x08e08, 0x0000),
++		A630_PROTECT_NORDWR(0x08e50, 0x001f),
++		A630_PROTECT_NORDWR(0x09624, 0x01db),
++		A630_PROTECT_NORDWR(0x09e70, 0x0001),
++		A630_PROTECT_NORDWR(0x09e78, 0x0187),
++		A630_PROTECT_NORDWR(0x0a630, 0x01cf),
++		A630_PROTECT_NORDWR(0x0ae02, 0x0000),
++		A630_PROTECT_NORDWR(0x0ae50, 0x032f),
++		A630_PROTECT_NORDWR(0x0b604, 0x0000),
++		A630_PROTECT_NORDWR(0x0be02, 0x0001),
++		A630_PROTECT_NORDWR(0x0be20, 0x17df),
++		A630_PROTECT_NORDWR(0x0f000, 0x0bff),
++		A630_PROTECT_RDONLY(0x0fc00, 0x1fff),
++		A630_PROTECT_NORDWR(0x11c00, 0x0000),
++	};
++
++	if (!gpu3d_va || !smmu_va || !ring_va || !scratch_va || saved_sqe_lo == 0) {
++		adreno_ready_flag = false;
++		return false;
++	}
++	OSIncrementAtomic64((volatile SInt64 *)&gpu_recoveries);
++	if (gpu_recoveries <= 16) {
++		sweet_adreno_report(why);
++	}
++
++	wr32(gpu3d_va, CP_SQE_CNTL, 0U);
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gpu3d_va, RBBM_SW_RESET_CMD, 1U);
++	(void)rd32(gpu3d_va, RBBM_SW_RESET_CMD);
++	delay_for_interval(1000, NSEC_PER_USEC);
++	wr32(gpu3d_va, RBBM_SW_RESET_CMD, 0U);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	wr32(smmu_va, cb_ctx_off + SMMU_CB_FSR, SMMU_FSR_ALL);
++	wr32(smmu_va, cb_ctx_off + SMMU_CB_TLBIASID, (uint32_t)SMMU_CORE_CB);
++	wr32(smmu_va, cb_ctx_off + SMMU_CB_TLBSYNC, 0U);
++	for (int i = 0; i < 1000 && (rd32(smmu_va, cb_ctx_off + SMMU_CB_TLBSTATUS) & 1U); i++) {
++		delay_for_interval(1, NSEC_PER_USEC);
++	}
++
++	wr32(gpu3d_va, GPU_WORD(0xf803), 0U);
++	wr32(gpu3d_va, GPU_WORD(0xf800), 0U);
++	wr32(gpu3d_va, GPU_WORD(0xf801), 0U);
++	wr32(gpu3d_va, GPU_WORD(0xf802), 0U);
++	wr32(gpu3d_va, GPU_WORD(0xf810), 0U);
++	for (unsigned i = 0; i < sizeof(addr_modes) / sizeof(addr_modes[0]); i++) {
++		wr32(gpu3d_va, GPU_WORD(addr_modes[i]), 1U);
++	}
++	wr32(gpu3d_va, GPU_WORD(0x0010), 3U);
++	wr32(gpu3d_va, GPU_WORD(0x302a), 9U);
++	wr32(gpu3d_va, GPU_WORD(0x050b), 0xffffffffU);
++	wr32(gpu3d_va, GPU_WORD(0x0e05), 0xffffffc0U);
++	wr32(gpu3d_va, GPU_WORD(0x0e06), 0x0001ffffU);
++	wr32(gpu3d_va, GPU_WORD(0x0e09), 0xfffff000U);
++	wr32(gpu3d_va, GPU_WORD(0x0e0a), 0x0001ffffU);
++	wr32(gpu3d_va, GPU_WORD(0x0e07), 0xfffff000U);
++	wr32(gpu3d_va, GPU_WORD(0x0e08), 0x0001ffffU);
++	wr32(gpu3d_va, GPU_WORD(0x0e0b), 0x00100000U);
++	wr32(gpu3d_va, GPU_WORD(0x0e0c), 0U);
++	wr32(gpu3d_va, GPU_WORD(0x0e0d), 0x001fffffU);
++	wr32(gpu3d_va, GPU_WORD(0x0e0e), 0U);
++	wr32(gpu3d_va, GPU_WORD(0x0e18), 0x804U);
++	wr32(gpu3d_va, GPU_WORD(0x0e17), 4U);
++	wr32(gpu3d_va, GPU_WORD(0x08c2), 0x010000c0U);
++	wr32(gpu3d_va, GPU_WORD(0x08c1), 0x8040362cU);
++	wr32(gpu3d_va, GPU_WORD(0x08c3), 128U);
++	wr32(gpu3d_va, GPU_WORD(0x9e00), 0x00180000U);
++	wr32(gpu3d_va, GPU_WORD(0x098d), 1U);
++	wr32(gpu3d_va, GPU_WORD(0x0500), 1U);
++	wr32(gpu3d_va, GPU_WORD(0x8e08), 0x00000004U);
++	wr32(gpu3d_va, GPU_WORD(0xb604), 0x00000004U);
++	wr32(gpu3d_va, GPU_WORD(0xae02), 0x00000004U);
++	wr32(gpu3d_va, GPU_WORD(0x0e01), (2U << 21));
++	wr32(gpu3d_va, GPU_WORD(0x0534), 0U);
++	wr32(gpu3d_va, GPU_WORD(0x001f), (1U << 30) | 0x1fffffU);
++	wr32(gpu3d_va, GPU_WORD(0x0e19), (1U << 7) | 1U);
++	wr32(gpu3d_va, GPU_WORD(0x084f), (1U << 0) | (1U << 1) | (1U << 3));
++	for (unsigned i = 0; i < 32; i++) {
++		wr32(gpu3d_va, GPU_WORD(0x0850U + i), a630_protect[i]);
++	}
++	wr32(gpu3d_va, GPU_WORD(0x0844), 0U);
++	wr32(gpu3d_va, GPU_WORD(0x8e04), 0x04100000U);
++	wr32(gpu3d_va, CP_SQE_CNTL, 0U);
++
++	bzero((void *)ring_va, (size_t)ring_words * 4U);
++	wr32(gpu3d_va, CP_SQE_INSTR_BASE, saved_sqe_lo);
++	wr32(gpu3d_va, CP_SQE_INSTR_BASE + 4U, saved_sqe_hi);
++	wr32(gpu3d_va, CP_RB_BASE, saved_rb_lo);
++	wr32(gpu3d_va, CP_RB_BASE + 4U, saved_rb_hi);
++	wr32(gpu3d_va, CP_RB_CNTL, saved_rb_cntl);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	wr32(gpu3d_va, CP_SQE_CNTL, 1U);
++	__asm__ volatile("dsb sy" ::: "memory");
++	delay_for_interval(5000, NSEC_PER_USEC);
++
++	ring_at = 0;
++	ring_type7(0x48U, 8U); /* CP_ME_INIT */
++	ring_push(0x0000002fU);
++	ring_push(0x00000003U);
++	ring_push(0x20000000U);
++	ring_push(0U);
++	ring_push(0U);
++	ring_push(0U);
++	ring_push(0U);
++	ring_push(0U);
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gpu3d_va, CP_RB_WPTR, ring_at);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	bool ok = false;
++	for (int i = 0; i < 200; i++) {
++		if (rd32(gpu3d_va, CP_RB_RPTR) == ring_at) {
++			ok = true;
++			break;
++		}
++		delay_for_interval(100, NSEC_PER_USEC);
++	}
++	*(volatile uint32_t *)(scratch_va + GPU_FENCE_AT) = gpu_fence;
++	gpu_timed = gpu_fence;
++	__asm__ volatile("dsb sy" ::: "memory");
++	if (!ok || sweet_adreno_faulted()) {
++		printf("SWEET GPU: recovery FAILED (#%llu) rptr=0x%x wptr=0x%x cp_int=0x%x\n",
++		    (unsigned long long)gpu_recoveries, rd32(gpu3d_va, CP_RB_RPTR), ring_at,
++		    rd32(gpu3d_va, CP_INTERRUPT_STATUS));
++		adreno_ready_flag = false;
++		return false;
++	}
++	if (gpu_recoveries <= 16) {
++		printf("SWEET GPU: recovered (#%llu) fence=%u rptr=0x%x\n",
++		    (unsigned long long)gpu_recoveries, gpu_fence, ring_at);
++	}
++	return true;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e16172f..788c5c2 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -55,6 +55,9 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern "C" int sweet_bind_current_thread(int cpu);   /* osfmk/kern/sched_prim.c */
+ extern "C" void thread_set_thread_name(thread_t th, const char *name);  /* osfmk/kern/thread.c */
++extern "C" bool sweet_adreno_ready(void);
++extern "C" bool sweet_adreno_done(uint32_t fence);
++extern "C" bool sweet_adreno_wait_for_display(uint32_t fence, uint64_t ms);
+ 
+ /*
+  * Galaxy S9: the framebuffer's own threads (the present work loop: cache
+@@ -182,7 +185,7 @@ s9_wr(vm_offset_t a, uint32_t v)
+  * sweetfb_fullclean: 1 = clean the whole slot before each flip, 0 = only the
+  * rows the dirty regions say CoreAnimation wrote.
+  */
+-static int sweetfb_zerocopy = 1, sweetfb_wait = 1, sweetfb_fullclean = 1;
++static int sweetfb_zerocopy = 1, sweetfb_wait = 1, sweetfb_fullclean = 1, sweetfb_wait_gpu = 1;
+ static uint64_t sweetfb_swaps, sweetfb_flips, sweetfb_copies, sweetfb_present_ns;
+ static uint64_t sweetfb_waits, sweetfb_wait_ns, sweetfb_wait_timeouts, sweetfb_wait_busy;
+ static uint64_t sweetfb_underruns;
+@@ -192,6 +195,8 @@ SYSCTL_INT(_kern, OID_AUTO, sweetfb_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &sweetfb_
+     "S9: SwapWait 0 = never waits, 1 = polls answer at once (default), 2 = always waits");
+ SYSCTL_INT(_kern, OID_AUTO, sweetfb_fullclean, CTLFLAG_RW | CTLFLAG_LOCKED, &sweetfb_fullclean, 0,
+     "S9: 1 = clean whole framebuffers before showing them, 0 = dirty rows only");
++SYSCTL_INT(_kern, OID_AUTO, sweetfb_wait_gpu, CTLFLAG_RW | CTLFLAG_LOCKED, &sweetfb_wait_gpu, 0,
++    "S9: 1 = wait for Adreno surface fence before scanout/present");
+ SYSCTL_QUAD(_kern, OID_AUTO, sweetfb_wait_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &sweetfb_wait_busy, "S9: SwapWait polls answered busy");
+ SYSCTL_QUAD(_kern, OID_AUTO, sweetfb_underruns, CTLFLAG_RD | CTLFLAG_LOCKED, &sweetfb_underruns, "S9: display interface underruns seen");
+ SYSCTL_QUAD(_kern, OID_AUTO, sweetfb_swaps, CTLFLAG_RD | CTLFLAG_LOCKED, &sweetfb_swaps, "S9: swaps received");
+@@ -274,6 +279,8 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	bool                    fPanelStale;    /* the panel memory lags behind the last frame */
+ 	uint32_t                fZCSaved[2][SWEET_ZC_NREGS];
+ 	uint32_t                fZCHalf, fZCOutW, fZCOutH;
++	IOBufferMemoryDescriptor *fSlotMem[SWEET_SURFACE_MAX_SLOTS];
++	uint32_t                fSlotCount;
+ 	/* Swap ids (fLock): last SwapEnd, last shown, flip handed to the SDE and not yet taken. */
+ 	uint32_t                fEndedID, fPresentedID, fPendingFlipID;
+ 	int32_t                 fDirtyY0, fDirtyY1;     /* canvas rows changed since the last copy (fLock) */
+@@ -541,21 +548,60 @@ AppleCLCD::start(IOService *provider)
+ 	 * as display slots for backboardd's canvas-sized framebuffers.
+ 	 */
+ 	int zc = 1;
++	int gpuShim = 0;
+ 	PE_parse_boot_argn("sweetfb_zerocopy", &zc, sizeof(zc));
++	PE_parse_boot_argn("gpu_a630_shim", &gpuShim, sizeof(gpuShim));
+ 	sweetfb_zerocopy = zc;
+ 	if (!fVsync60 && fScale && zeroCopyInit()) {
+ 		uint32_t bpr = (fLogicalW * 4 + 63) & ~63U;     /* SweetSurface's row alignment */
+ 		uint64_t slotSize = round_page((uint64_t)bpr * fLogicalH);
+-		uint64_t base = fPhys + S9_FBCON_SIZE;
+-		uint32_t count = (uint32_t)((S9_SPLASH_END - base) / slotSize);
+-		if (count >= 2) {
+-			sweet_surface_set_display_slots(base, slotSize, count, fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA);
++		IOOptionBits cacheMode = (gpuShim == 1) ? kIOMapWriteCombineCache : kIOMapCopybackCache;
++		uint64_t slotPhys[SWEET_SURFACE_MAX_SLOTS] = {};
++		fSlotCount = 0;
++		for (uint32_t k = 0; k < 3; k++) {
++			IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | cacheMode,
++			    slotSize, 0x00000000FFFFFFFFULL);
++			if (mem == NULL) {
++				IOLog("SWEET FB: slot %u alloc failed (%llu bytes)\n", k, slotSize);
++				break;
++			}
++			IOByteCount segLen = 0;
++			addr64_t pa = mem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
++			if (pa == 0 || segLen < slotSize || pa + slotSize > 0x100000000ULL) {
++				IOLog("SWEET FB: slot %u bad PA 0x%llx len %llu\n", k, (unsigned long long)pa, (unsigned long long)segLen);
++				mem->release();
++				break;
++			}
++			fSlotMem[fSlotCount] = mem;
++			slotPhys[fSlotCount] = pa;
++			fSlotCount++;
++		}
++		if (fSlotCount < 3) {
++			uint64_t splashBase = fPhys + S9_FBCON_SIZE;
++			while (fSlotCount < 3 && splashBase + slotSize <= S9_SPLASH_END) {
++				fSlotMem[fSlotCount] = NULL;
++				slotPhys[fSlotCount] = splashBase;
++				fSlotCount++;
++				splashBase += slotSize;
++			}
++		}
++		if (fSlotCount >= 2) {
++			sweet_surface_set_display_slots(slotPhys, fSlotMem, slotSize, fSlotCount,
++			    fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA, cacheMode);
+ 		} else {
++			for (uint32_t k = 0; k < fSlotCount; k++) {
++				OSSafeReleaseNULL(fSlotMem[k]);
++			}
++			fSlotCount = 0;
+ 			fZCReady = false;
+ 		}
+ 	}
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
++	if (fZCReady && gpuShim == 1) {
++		setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
++	}
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+@@ -678,8 +724,14 @@ AppleCLCD::presentPending(void)
+ 			fWaitsAtWin = sweetfb_waits;
+ 			fWaitNsAtWin = sweetfb_wait_ns;
+ 		}
+-		IOLockLock(fShowLock);
+ 		SweetSurface *zs = (fZCReady && sweetfb_zerocopy) ? zeroCopySurface(rec) : NULL;
++		if (zs != NULL && sweetfb_wait_gpu) {
++			uint32_t gf = __atomic_load_n(&zs->gpuFence, __ATOMIC_ACQUIRE);
++			if (gf != 0 && sweet_adreno_ready() && !sweet_adreno_done(gf)) {
++				sweet_adreno_wait_for_display(gf, 200);
++			}
++		}
++		IOLockLock(fShowLock);
+ 		if (zs != NULL) {
+ 			flip(zs, id);           /* shown from the next frame on: SwapWait tells */
+ 			zs->release();
+@@ -938,6 +990,12 @@ AppleCLCD::present(const uint8_t *rec, int32_t y0, int32_t y1)
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
++		if (sweetfb_wait_gpu) {
++			uint32_t gf = __atomic_load_n(&s->gpuFence, __ATOMIC_ACQUIRE);
++			if (gf != 0 && sweet_adreno_ready() && !sweet_adreno_done(gf)) {
++				sweet_adreno_wait_for_display(gf, 200);
++			}
++		}
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+@@ -1195,7 +1253,7 @@ AppleCLCD::zeroCopySurface(const uint8_t *rec)
+ 	}
+ 	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54));
+ 	if (s != NULL && (s->slot < 0 || s->width != fLogicalW || s->height != fLogicalH ||
+-	    s->bytesPerRow > 0xffff || s->phys == 0 || s->phys + s->allocSize > S9_SPLASH_END)) {
++	    s->bytesPerRow > 0xffff || s->phys == 0 || s->phys + s->allocSize > 0x100000000ULL)) {
+ 		OSSafeReleaseNULL(s);
+ 	}
+ 	return s;
+@@ -1217,7 +1275,7 @@ AppleCLCD::flip(SweetSurface *s, uint32_t id)
+ 		y1 = s->height;
+ 		dirty = true;
+ 	}
+-	if (dirty) {
++	if (dirty && s->mapCache != kIOMapWriteCombineCache) {
+ 		uintptr_t k = s->kernelAddress();
+ 		if (k != 0) {
+ 			sweet_surface_clean(k + (uint64_t)y0 * s->bytesPerRow, (uint64_t)(y1 - y0) * s->bytesPerRow);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index ed11399..bdac6ea 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -18,6 +18,7 @@
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
++#include <sys/proc.h>
+ #include <sys/systm.h>
+ #include <sys/sysctl.h>
+ 
+@@ -40,6 +41,9 @@ bool sweet_adreno_done(uint32_t fence);
+ uint32_t sweet_adreno_last(void);
+ void sweet_adreno_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+ void sweet_adreno_report(const char *why);
++void sweet_adreno_report_ex(const char *why, uint64_t *far_out, uint64_t *ib1_out, uint64_t *ib2_out);
++bool sweet_adreno_faulted(void);
++bool sweet_adreno_recover(const char *why);
+ void sweet_adreno_stop(void);
+ }
+ 
+@@ -150,7 +154,6 @@ struct sweet_gpu_surface {
+ #define GPU_LEFT            256
+ 
+ static IOLock *gGPULock;
+-static bool gGPUReported;
+ static bool gGPUCached;
+ static uint32_t gGPUKeep = 1;
+ static uint64_t gSysctlSubmits;
+@@ -158,6 +161,28 @@ static uint64_t gSysctlSubmits;
+ SYSCTL_QUAD(_kern, OID_AUTO, sweet_gpu_submits, CTLFLAG_RD | CTLFLAG_LOCKED, &gSysctlSubmits,
+     "S9: SweetGPU total submissions");
+ 
++static uint32_t gGPURecoverLogs;
++struct gpu_freed_rec {
++	uint64_t address;
++	uint64_t size;
++	uint32_t surface_id;
++	uint32_t fence;
++	char     proc[16];
++};
++static struct gpu_freed_rec gGPUFreed[32];
++static uint32_t gGPUFreedHead;
++
++static void
++gpuRecordFreed(uint64_t address, uint64_t size, SweetSurface *s, uint32_t fence)
++{
++	struct gpu_freed_rec *r = &gGPUFreed[gGPUFreedHead++ & 31U];
++	r->address = address;
++	r->size = size;
++	r->surface_id = s != NULL ? s->id : 0;
++	r->fence = fence;
++	proc_selfname(r->proc, sizeof(r->proc));
++}
++
+ static bool
+ gpuWait(uint32_t fence, uint64_t milliseconds)
+ {
+@@ -168,16 +193,20 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 		if (sweet_adreno_done(fence)) {
+ 			return true;
+ 		}
+-		if (mach_absolute_time() - began >= patience || gGPUReported) {
++		if (sweet_adreno_faulted()) {
++			sweet_adreno_recover("fault during wait");
++			return sweet_adreno_done(fence);
++		}
++		if (mach_absolute_time() - began >= patience) {
+ 			break;
+ 		}
+ 		IOLockUnlock(gGPULock);
+ 		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+ 		IOLockLock(gGPULock);
+ 	}
+-	if (milliseconds >= 1000 && !gGPUReported) {
+-		gGPUReported = true;
+-		sweet_adreno_report("no answer");
++	if (milliseconds >= 500) {
++		sweet_adreno_recover("no answer");
++		return sweet_adreno_done(fence);
+ 	}
+ 	return false;
+ }
+@@ -242,6 +271,7 @@ struct gpu_buffer {
+ 	uint8_t *kernel;
+ 	SweetSurface *surface;
+ 	bool client;
++	uint32_t refs;
+ 	uint64_t address;
+ 	uint64_t size;
+ 	uint32_t flags;
+@@ -290,7 +320,8 @@ class SweetGPUUserClient : public IOUserClient {
+ 	    uint32_t flags, uint32_t *handle);
+ 	bool keep(IOMemoryDescriptor *memory, uint8_t *kernel, uint64_t address, uint64_t size, uint32_t flags);
+ 	void dropKept(struct gpu_kept *k);
+-	void freeBuffer(struct gpu_buffer *b);
++	void freeBuffer(struct gpu_buffer *b, bool force = false);
++	void dumpFaultContext(const char *why, uint64_t far, uint64_t ib1, uint64_t ib2);
+ 	void reap(void);
+ 	IOReturn gemNew(struct msm_gem_new *request);
+ 	IOReturn gemInfo(struct msm_gem_info *request);
+@@ -331,14 +362,53 @@ SweetGPUUserClient::start(IOService *provider)
+ }
+ 
+ void
+-SweetGPUUserClient::freeBuffer(struct gpu_buffer *slot)
++SweetGPUUserClient::dumpFaultContext(const char *why, uint64_t far, uint64_t ib1, uint64_t ib2)
++{
++	if (gGPURecoverLogs >= 16) {
++		return;
++	}
++	gGPURecoverLogs++;
++	char pname[32];
++	proc_selfname(pname, sizeof(pname));
++	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
++		struct gpu_buffer *b = &fBuffers[i];
++		if (b->memory == NULL) {
++			continue;
++		}
++		if ((far && far >= b->address && far < b->address + b->size) ||
++		    (ib1 && ib1 >= b->address && ib1 < b->address + b->size) ||
++		    (ib2 && ib2 >= b->address && ib2 < b->address + b->size)) {
++			IOLog("SWEET GPU: fault %s proc=%s active h=%u va=0x%llx..0x%llx surf=%u refs=%u fence=%u client=%d\n",
++			    why, pname, i + 1, (unsigned long long)b->address, (unsigned long long)(b->address + b->size),
++			    b->surface ? b->surface->id : 0, b->refs, b->fence, b->client);
++		}
++	}
++	if (far != 0) {
++		for (uint32_t i = 0; i < 32; i++) {
++			struct gpu_freed_rec *r = &gGPUFreed[i];
++			if (r->size != 0 && far >= r->address && far < r->address + r->size) {
++				IOLog("SWEET GPU: fault %s far=0x%llx matches FREED va=0x%llx..0x%llx proc=%s surf=%u fence=%u\n",
++				    why, (unsigned long long)far, (unsigned long long)r->address,
++				    (unsigned long long)(r->address + r->size), r->proc, r->surface_id, r->fence);
++			}
++		}
++	}
++}
++
++void
++SweetGPUUserClient::freeBuffer(struct gpu_buffer *slot, bool force)
+ {
++	if (!force && slot->refs > 1) {
++		slot->refs--;
++		return;
++	}
+ 	struct gpu_buffer saved = *slot;
+ 	struct gpu_buffer *b = &saved;
+ 
+ 	slot->memory = NULL;
+ 	slot->surface = NULL;
+ 	slot->client = false;
++	slot->refs = 0;
+ 	fBufferCount--;
+ 	fBufferBytes -= b->size;
+ 
+@@ -368,9 +438,13 @@ SweetGPUUserClient::freeBuffer(struct gpu_buffer *slot)
+ 	    keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
+ 		b->memory = NULL;
+ 	} else if (sweet_adreno_ready()) {
++		gpuRecordFreed(b->address, b->size, b->surface, b->fence);
+ 		sweet_adreno_unmap(b->address, b->size);
+ 		sweet_adreno_address_free(b->address, b->size);
+ 	}
++	if (!busy && b->client && b->memory != NULL) {
++		b->memory->complete();
++	}
+ 	if (b->memory != NULL) {
+ 		b->memory->release();
+ 	}
+@@ -392,9 +466,13 @@ SweetGPUUserClient::reap(void)
+ 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
+ 			left->memory = NULL;
+ 		} else if (sweet_adreno_ready()) {
++			gpuRecordFreed(left->address, left->size, left->surface, left->fence);
+ 			sweet_adreno_unmap(left->address, left->size);
+ 			sweet_adreno_address_free(left->address, left->size);
+ 		}
++		if (left->client && left->memory != NULL) {
++			left->memory->complete();
++		}
+ 		if (left->memory != NULL) {
+ 			left->memory->release();
+ 		}
+@@ -415,7 +493,7 @@ SweetGPUUserClient::clientClose(void)
+ 		}
+ 		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+ 			if (fBuffers[i].memory != NULL) {
+-				freeBuffer(&fBuffers[i]);
++				freeBuffer(&fBuffers[i], true);
+ 			}
+ 		}
+ 		reap();
+@@ -486,6 +564,7 @@ SweetGPUUserClient::newBuffer(IOMemoryDescriptor *memory, uint64_t from, uint64_
+ 	}
+ 	b->size = size;
+ 	b->flags = flags;
++	b->refs = 1;
+ 	b->seed = 0;
+ 	b->pushed = 0;
+ 	b->seen = false;
+@@ -581,6 +660,7 @@ SweetGPUUserClient::gemNew(struct msm_gem_new *request)
+ 			b->address = found->address;
+ 			b->size = found->size;
+ 			b->flags = found->flags;
++			b->refs = 1;
+ 			fNextBuffer = h + 1;
+ 			fBufferCount++;
+ 			fBufferBytes += size;
+@@ -659,6 +739,7 @@ SweetGPUUserClient::surfaceBuffer(struct sweet_gpu_surface *request)
+ 		}
+ 	}
+ 	if (b != NULL) {
++		b->refs++;
+ 		s->release();
+ 	} else if ((b = newBuffer(s->memory, 0, size, 0, &request->handle)) != NULL) {
+ 		s->memory->retain();
+@@ -771,6 +852,9 @@ SweetGPUUserClient::submit(struct msm_gem_submit *request)
+ 			continue;
+ 		}
+ 		if (b->surface != NULL) {
++			if (b->surface->mapCache == kIOMapWriteCombineCache) {
++				continue;
++			}
+ 			uint32_t seed = sweet_surface_seed_read(b->surface);
+ 			if (seed == b->seed && !b->seen && (began - b->pushed) < again) {
+ 				continue;
+@@ -803,7 +887,8 @@ SweetGPUUserClient::submit(struct msm_gem_submit *request)
+ 		if (cmds[i].type != MSM_SUBMIT_CMD_BUF) {
+ 			continue;
+ 		}
+-		if (b == NULL || cmds[i].nr_relocs != 0 || (cmds[i].size & 3U) || (cmds[i].submit_offset & 3U) ||
++		if (b == NULL || cmds[i].nr_relocs != 0 || cmds[i].size == 0 ||
++		    (cmds[i].size & 3U) || (cmds[i].submit_offset & 3U) ||
+ 		    (uint64_t)cmds[i].submit_offset + cmds[i].size > b->size) {
+ 			IOLockUnlock(gGPULock);
+ 			goto out;
+@@ -811,6 +896,16 @@ SweetGPUUserClient::submit(struct msm_gem_submit *request)
+ 		addresses[count] = b->address + cmds[i].submit_offset;
+ 		words[count++] = cmds[i].size / 4U;
+ 	}
++	if (count == 0) {
++		IOLockUnlock(gGPULock);
++		goto out;
++	}
++	if (sweet_adreno_faulted()) {
++		uint64_t far = 0, ib1 = 0, ib2 = 0;
++		sweet_adreno_report_ex("pre-submit fault", &far, &ib1, &ib2);
++		dumpFaultContext("pre-submit", far, ib1, ib2);
++		sweet_adreno_recover("pre-submit");
++	}
+ 	request->fence = sweet_adreno_submit(addresses, words, count);
+ 	if (request->fence != 0) {
+ 		gSysctlSubmits++;
+@@ -818,12 +913,16 @@ SweetGPUUserClient::submit(struct msm_gem_submit *request)
+ 			struct gpu_buffer *b = buffer(bos[i].handle);
+ 			if (b != NULL) {
+ 				b->fence = request->fence;
++				if (b->surface != NULL) {
++					__atomic_store_n(&b->surface->gpuFence, request->fence, __ATOMIC_RELEASE);
++				}
+ 			}
+ 		}
+ 		ret = kIOReturnSuccess;
+ 	} else {
+-		gGPUReported = true;
+-		sweet_adreno_report("ring full");
++		uint64_t far = 0, ib1 = 0, ib2 = 0;
++		sweet_adreno_report_ex("ring full", &far, &ib1, &ib2);
++		dumpFaultContext("ring full", far, ib1, ib2);
+ 		ret = kIOReturnBusy;
+ 	}
+ 	IOLockUnlock(gGPULock);
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index f07e710..75dd272 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -87,16 +87,19 @@ SYSCTL_QUAD(_kern, OID_AUTO, sweet_surface_create_bytes, CTLFLAG_RD | CTLFLAG_LO
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+ /* Galaxy S9: display slots (sweet_surface_set_display_slots), under sweet_surface_lock. */
+-static uint64_t      sweet_slot_phys, sweet_slot_size;
+-static uint32_t      sweet_slot_count, sweet_slot_width, sweet_slot_height, sweet_slot_format;
+-static SweetSurface *sweet_slot_surface[SWEET_SURFACE_MAX_SLOTS];
++static uint64_t                  sweet_slot_phys[SWEET_SURFACE_MAX_SLOTS];
++static IOBufferMemoryDescriptor *sweet_slot_mem[SWEET_SURFACE_MAX_SLOTS];
++static uint64_t                  sweet_slot_size;
++static uint32_t                  sweet_slot_count, sweet_slot_width, sweet_slot_height, sweet_slot_format;
++static IOOptionBits              sweet_slot_cache = kIOMapCopybackCache;
++static SweetSurface             *sweet_slot_surface[SWEET_SURFACE_MAX_SLOTS];
+ 
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+ SweetSurface::free()
+ {
+-	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
++	if (slot < 0 && OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+ 	if (slot >= 0 && slot < SWEET_SURFACE_MAX_SLOTS) {
+@@ -145,20 +148,34 @@ sweet_surface_clean(uintptr_t va, uint64_t len)
+ static void sweet_surface_init_lock(void);
+ 
+ void
+-sweet_surface_set_display_slots(uint64_t phys, uint64_t slotSize, uint32_t count,
+-    uint32_t width, uint32_t height, uint32_t pixelFormat)
++sweet_surface_set_display_slots(const uint64_t *phys, IOBufferMemoryDescriptor * const *mems,
++    uint64_t slotSize, uint32_t count, uint32_t width, uint32_t height, uint32_t pixelFormat,
++    IOOptionBits cacheMode)
+ {
+ 	sweet_surface_init_lock();
+ 	IOLockLock(sweet_surface_lock);
+-	sweet_slot_phys = phys;
++	uint32_t n = count < SWEET_SURFACE_MAX_SLOTS ? count : SWEET_SURFACE_MAX_SLOTS;
++	for (uint32_t i = 0; i < SWEET_SURFACE_MAX_SLOTS; i++) {
++		OSSafeReleaseNULL(sweet_slot_mem[i]);
++		sweet_slot_phys[i] = 0;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		sweet_slot_phys[i] = phys[i];
++		sweet_slot_mem[i] = mems != NULL ? mems[i] : NULL;
++		if (sweet_slot_mem[i] != NULL) {
++			sweet_slot_mem[i]->retain();
++		}
++	}
+ 	sweet_slot_size = slotSize;
+-	sweet_slot_count = count < SWEET_SURFACE_MAX_SLOTS ? count : SWEET_SURFACE_MAX_SLOTS;
++	sweet_slot_count = n;
+ 	sweet_slot_width = width;
+ 	sweet_slot_height = height;
+ 	sweet_slot_format = pixelFormat;
++	sweet_slot_cache = cacheMode;
+ 	IOLockUnlock(sweet_surface_lock);
+-	IOLog("SWEET SURF: %u display slots of %llu bytes at 0x%llx for %ux%u 0x%x\n",
+-	    sweet_slot_count, slotSize, phys, width, height, pixelFormat);
++	IOLog("SWEET SURF: %u display slots of %llu bytes (first 0x%llx, cache 0x%x) for %ux%u 0x%x\n",
++	    sweet_slot_count, slotSize, n > 0 ? sweet_slot_phys[0] : 0ULL, (unsigned)cacheMode,
++	    width, height, pixelFormat);
+ }
+ 
+ /* A free slot for s (backboardd's framebuffer geometry), or -1. Lock held. */
+@@ -1018,16 +1035,25 @@ IOSurfaceRootUserClient::createWithProps(OSDictionary *props, uint32_t parentID,
+ 		 * rows it wrote before the display engine fetches them.
+ 		 */
+ 		s->slot = slot;
+-		s->phys = sweet_slot_phys + (uint64_t)slot * sweet_slot_size;
+-		s->memory = IOMemoryDescriptor::withPhysicalAddress(s->phys, s->allocSize, kIODirectionInOut);
+-		s->mapCache = kIOMapCopybackCache;
+-		s->kernelMapCache = kIOMapCopybackCache;
++		s->phys = sweet_slot_phys[slot];
++		if (sweet_slot_mem[slot] != NULL) {
++			sweet_slot_mem[slot]->retain();
++			s->memory = sweet_slot_mem[slot];
++		} else {
++			s->memory = IOMemoryDescriptor::withPhysicalAddress(s->phys, s->allocSize, kIODirectionInOut);
++		}
++		s->mapCache = sweet_slot_cache;
++		s->kernelMapCache = sweet_slot_cache;
+ 		uintptr_t k = s->memory != NULL ? s->kernelAddress() : 0;
+ 		if (k == 0) {
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+ 			bzero((void *)k, s->allocSize);
+-			sweet_surface_clean(k, s->allocSize);
++			if (s->mapCache != kIOMapWriteCombineCache) {
++				sweet_surface_clean(k, s->allocSize);
++			} else {
++				__asm__ volatile ("dsb sy" ::: "memory");
++			}
+ 			s->dirtyY0 = 0;
+ 			s->dirtyY1 = s->height;
+ 			if (!sweet_surface_publish(s)) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 2be5974..68762cb 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -49,6 +49,7 @@ public:
+ 	int32_t                   slot;
+ 	uint64_t                  phys;
+ 	uint32_t                  dirtyY0, dirtyY1;
++	volatile uint32_t         gpuFence;
+ 	task_t                    clientTask;
+ 	uint64_t                  clientAddress;
+ 	bool                      clientPrepared;
+@@ -80,8 +81,9 @@ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+  * phys for backboardd's width x height pixelFormat framebuffers (no planes).
+  */
+ #define SWEET_SURFACE_MAX_SLOTS         4
+-void sweet_surface_set_display_slots(uint64_t phys, uint64_t slotSize, uint32_t count,
+-    uint32_t width, uint32_t height, uint32_t pixelFormat);
++void sweet_surface_set_display_slots(const uint64_t *phys, IOBufferMemoryDescriptor * const *mems,
++    uint64_t slotSize, uint32_t count, uint32_t width, uint32_t height, uint32_t pixelFormat,
++    IOOptionBits cacheMode);
+ 
+ /* A swap changed rows [y0, y1) of the display (y0 < 0: all of it): every slot surface must catch up. */
+ void sweet_surface_slots_dirty(int32_t y0, int32_t y1);
