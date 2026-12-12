@@ -106,16 +106,16 @@ sbreload || killall -9 SpringBoard
 EOF
 chmod 755 "$mnt/usr/libexec/ios-s9-jbsetup"
 
-# One respring per boot (launchd job com.ios-s9.respring, tools/jb-launchd.py):
-# SpringBoard starts before com.ios-s9.ellekit's loader has set up injection,
-# so the first SpringBoard of every boot has no tweaks.
+# One UI restart per boot (launchd job com.ios-s9.respring, tools/jb-launchd.py):
+# backboardd and SpringBoard start before com.ios-s9.ellekit's loader has set
+# up tweak injection, so both start without tweaks (including S9EAGL.dylib).
 cat > "$mnt/usr/libexec/ios-s9-respring" <<'EOF'
 #!/bin/sh
-# Galaxy S9 iOS: one respring per boot (launchd job com.ios-s9.respring).
-# SpringBoard starts before com.ios-s9.ellekit's loader has set up tweak
-# injection, so the first SpringBoard of every boot runs without tweaks.
+# Galaxy S9 iOS: one backboardd+SpringBoard restart per boot (com.ios-s9.respring).
+# backboardd and SpringBoard start before com.ios-s9.ellekit's loader has set
+# up tweak injection, so the first backboardd/SpringBoard run without tweaks.
 # Wait for SpringBoard to be up and the loader to be done, then restart
-# SpringBoard once: the new one gets the tweaks.
+# backboardd once (SpringBoard restarts with it): both get the tweaks.
 running() { ps -axo comm | grep -q "$1"; }
 i=0
 while [ $i -lt 900 ]; do
@@ -126,8 +126,8 @@ while [ $i -lt 900 ]; do
 	i=$((i + 2))
 done
 sleep 20
-echo "$(date) respring after ${i}s"
-killall -9 SpringBoard
+echo "$(date) respring (backboardd) after ${i}s"
+killall -9 backboardd
 EOF
 chmod 755 "$mnt/usr/libexec/ios-s9-respring"
 

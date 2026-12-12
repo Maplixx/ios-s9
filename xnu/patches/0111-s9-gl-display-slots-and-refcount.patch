@@ -1,0 +1,64 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 161b577..0fb835b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -555,10 +555,18 @@ AppleCLCD::start(IOService *provider)
+ 	if (!fVsync60 && fScale && zeroCopyInit()) {
+ 		uint32_t bpr = (fLogicalW * 4 + 511) & ~511U;   /* covers 4544 and 4608 row strides */
+ 		uint64_t slotSize = round_page((uint64_t)bpr * fLogicalH);
++		if (gpuShim == 1 && slotSize < (16ULL << 20)) {
++			/*
++			 * CoreAnimation's EAGLServer allocates 13,893,632-byte (848-page)
++			 * IOSurfaces for 1125x2436 BGRA display framebuffers.
++			 */
++			slotSize = (16ULL << 20);
++		}
+ 		IOOptionBits cacheMode = (gpuShim == 1) ? kIOMapWriteCombineCache : kIOMapCopybackCache;
++		uint32_t targetSlots = (gpuShim == 1) ? SWEET_SURFACE_MAX_SLOTS : 3;
+ 		uint64_t slotPhys[SWEET_SURFACE_MAX_SLOTS] = {};
+ 		fSlotCount = 0;
+-		for (uint32_t k = 0; k < 3; k++) {
++		for (uint32_t k = 0; k < targetSlots; k++) {
+ 			IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | cacheMode,
+ 			    slotSize, 0x00000000FFFFFFFFULL);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index bdac6ea..c23791d 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -511,6 +511,26 @@ SweetGPUUserClient::clientClose(void)
+ void
+ SweetGPUUserClient::free(void)
+ {
++	if (fLeftCount > 0) {
++		IOLockLock(gGPULock);
++		for (uint32_t i = 0; i < fLeftCount; i++) {
++			struct gpu_left *left = &fLeft[i];
++			if (sweet_adreno_ready()) {
++				if (left->fence != 0 && !sweet_adreno_done(left->fence)) {
++					gpuWait(left->fence, 500);
++				}
++				sweet_adreno_unmap(left->address, left->size);
++				sweet_adreno_address_free(left->address, left->size);
++			}
++			if (left->client && left->memory != NULL) {
++				left->memory->complete();
++			}
++			OSSafeReleaseNULL(left->memory);
++			OSSafeReleaseNULL(left->surface);
++		}
++		fLeftCount = 0;
++		IOLockUnlock(gGPULock);
++	}
+ 	if (fBuffers != NULL) {
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+@@ -739,7 +759,7 @@ SweetGPUUserClient::surfaceBuffer(struct sweet_gpu_surface *request)
+ 		}
+ 	}
+ 	if (b != NULL) {
+-		b->refs++;
++		/* Mesa freedreno deduplicates handles in userspace and sends one GEM_CLOSE. */
+ 		s->release();
+ 	} else if ((b = newBuffer(s->memory, 0, size, 0, &request->handle)) != NULL) {
+ 		s->memory->retain();
