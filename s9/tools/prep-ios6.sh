@@ -127,7 +127,7 @@ while [ $i -lt 900 ]; do
 done
 sleep 20
 echo "$(date) respring (backboardd) after ${i}s"
-killall -9 backboardd
+killall -9 backboardd SpringBoard
 EOF
 chmod 755 "$mnt/usr/libexec/ios-s9-respring"
 

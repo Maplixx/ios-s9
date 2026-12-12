@@ -172,7 +172,7 @@ say_log_file(const char *line, size_t len)
 {
 	static size_t written;
 	FILE *f;
-	if (written >= 262144) {
+	if (strcmp(getprogname(), "backboardd") != 0 || written >= 262144) {
 		return;
 	}
 	f = fopen("/var/mobile/Library/S9EAGL/log.txt", "a");
@@ -259,7 +259,7 @@ struct image {
 	GLuint texture;
 	IOSurfaceRef surface;
 	bool target;                    /* drawn into (attachImage) rather than shown (texImageIOSurface) */
-	bool invert, drawn;
+	bool invert, drawn, need_mirror_blit;
 	bool shared;                    /* the texture is the surface's memory: nothing to copy */
 	GLuint mirror;                  /* a texture that is the surface's memory, which the GPU copies the frame into (blit_targets) */
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
@@ -280,6 +280,13 @@ struct eagl {
 	unsigned long api;
 	struct image images[256];
 	unsigned image_count;
+	struct {
+		uint32_t surface_id;
+		GLsizei width, height;
+		GLuint texture;
+		uint64_t seq;
+	} mirror_cache[6];
+	uint64_t mirror_seq;
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
@@ -381,6 +388,7 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  * Boot-arg glblit=0: the surface's memory, as before.
  */
 static int blit_targets = 1;
+static int pool_display_surfaces = 1;
 /*
  * A frame that is handed to the display must have been drawn. The display's driver waits for
  * the GPU itself before it puts a surface on the panel, on a thread of its own, and says so in
@@ -557,6 +565,54 @@ image_of(struct eagl *e, GLuint texture)
 	return NULL;
 }
 
+static GLuint
+mirror_cache_take(struct eagl *e, uint32_t sid, GLsizei w, GLsizei h)
+{
+	for (unsigned i = 0; i < sizeof(e->mirror_cache) / sizeof(e->mirror_cache[0]); i++) {
+		if (e->mirror_cache[i].texture != 0 && e->mirror_cache[i].surface_id == sid &&
+		    e->mirror_cache[i].width == w && e->mirror_cache[i].height == h) {
+			GLuint tex = e->mirror_cache[i].texture;
+			e->mirror_cache[i].texture = 0;
+			e->mirror_cache[i].surface_id = 0;
+			return tex;
+		}
+	}
+	return 0;
+}
+
+static void
+mirror_cache_put(struct eagl *e, uint32_t sid, GLsizei w, GLsizei h, GLuint tex)
+{
+	unsigned slot = 0;
+	uint64_t best_seq = ~0ull;
+
+	if (tex == 0) {
+		return;
+	}
+	if (sid == 0) {
+		glDeleteTextures(1, &tex);
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(e->mirror_cache) / sizeof(e->mirror_cache[0]); i++) {
+		if (e->mirror_cache[i].texture == 0) {
+			slot = i;
+			break;
+		}
+		if (e->mirror_cache[i].seq < best_seq) {
+			best_seq = e->mirror_cache[i].seq;
+			slot = i;
+		}
+	}
+	if (e->mirror_cache[slot].texture != 0) {
+		glDeleteTextures(1, &e->mirror_cache[slot].texture);
+	}
+	e->mirror_cache[slot].surface_id = sid;
+	e->mirror_cache[slot].width = w;
+	e->mirror_cache[slot].height = h;
+	e->mirror_cache[slot].texture = tex;
+	e->mirror_cache[slot].seq = ++e->mirror_seq;
+}
+
 static struct image *
 image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 {
@@ -570,7 +626,7 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 		image = &e->images[e->image_count++];
 	} else {
 		if (image->mirror != 0) {
-			glDeleteTextures(1, &image->mirror);
+			mirror_cache_put(e, IOSurfaceGetID(image->surface), image->width, image->height, image->mirror);
 		}
 		CFRelease(image->surface);
 	}
@@ -587,7 +643,7 @@ image_forget(struct eagl *e, GLuint texture)
 
 	if (image != NULL) {
 		if (image->mirror != 0) {
-			glDeleteTextures(1, &image->mirror);
+			mirror_cache_put(e, IOSurfaceGetID(image->surface), image->width, image->height, image->mirror);
 		}
 		CFRelease(image->surface);
 		*image = e->images[--e->image_count];
@@ -637,16 +693,20 @@ surface_mirrored(struct eagl *e, struct image *image)
 	    (size_t)image->width != IOSurfaceGetWidth(surface) || (size_t)image->height != IOSurfaceGetHeight(surface)) {
 		return false;
 	}
-	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-	glGenTextures(1, &image->mirror);
-	glBindTexture(GL_TEXTURE_2D, image->mirror);
-	if (!hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
+	uint32_t sid = IOSurfaceGetID(surface);
+	image->mirror = mirror_cache_take(e, sid, image->width, image->height);
+	if (image->mirror == 0) {
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		glGenTextures(1, &image->mirror);
+		glBindTexture(GL_TEXTURE_2D, image->mirror);
+		if (!hakios_gl_surface_texture(e->gl, sid)) {
+			glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+			glDeleteTextures(1, &image->mirror);
+			image->mirror = 0;
+			return false;
+		}
 		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
-		glDeleteTextures(1, &image->mirror);
-		image->mirror = 0;
-		return false;
 	}
-	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
 	e->shared++;
 	return true;
 }
@@ -724,17 +784,34 @@ surface_changed(struct eagl *e, struct image *image)
 	if (image->looked == e->frames + 1 || base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
 		return false;
 	}
-	if (still_seldom && image->unchanged >= STILL_LOOKS && (e->frames + IOSurfaceGetID(surface)) % STILL_EVERY != 0) {
+	unsigned looks_limit = size > (512u << 10) ? 16u : STILL_LOOKS;
+	unsigned every = size > (512u << 10) ? 32u : STILL_EVERY;
+	if (still_seldom && image->unchanged >= looks_limit && (e->frames + IOSurfaceGetID(surface)) % every != 0) {
 		return false;
 	}
 	image->looked = e->frames + 1;
-	for (size_t at = 0; at + 8 <= size; at += 8) {
+	uint64_t s0 = sum, s1 = sum ^ 0x517cc1b727220a95ull, s2 = sum ^ 0x94d049bb133111ebull, s3 = sum ^ 0xbf58476d1ce4e5b9ull;
+	size_t at = 0;
+	for (; at + 32 <= size; at += 32) {
+		uint64_t w0, w1, w2, w3;
+		memcpy(&w0, base + at, 8);
+		memcpy(&w1, base + at + 8, 8);
+		memcpy(&w2, base + at + 16, 8);
+		memcpy(&w3, base + at + 24, 8);
+		s0 = (s0 ^ w0) * 0x9e3779b97f4a7c15ull;
+		s1 = (s1 ^ w1) * 0xbf58476d1ce4e5b9ull;
+		s2 = (s2 ^ w2) * 0x94d049bb133111ebull;
+		s3 = (s3 ^ w3) * 0x517cc1b727220a95ull;
+	}
+	sum = s0 ^ (s1 << 13) ^ (s2 >> 7) ^ (s3 << 29);
+	for (; at + 8 <= size; at += 8) {
 		memcpy(&word, base + at, 8);
 		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
 		sum ^= sum >> 29;
 	}
+	sum ^= sum >> 29;
 	if (sum == image->sum) {
-		image->unchanged += image->unchanged < STILL_LOOKS;
+		image->unchanged += image->unchanged < looks_limit;
 		return false;
 	}
 	image->sum = sum;
@@ -841,6 +918,57 @@ surface_to_texture(struct eagl *e, struct image *image)
 	e->upload_bytes += row * (size_t)image->height;
 }
 
+/* Copy a 2D texture to another on the GPU without touching CPU-mapped WC memory. */
+static void
+blit_texture(struct eagl *e, GLuint src, GLuint dst, GLsizei w, GLsizei h, bool src_inverted, bool dst_inverted)
+{
+	GLint read = 0, draw = 0;
+	GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	if (e->writer == 0) {
+		glGenFramebuffers(1, &e->writer);
+	}
+	if (scissored) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+	glBlitFramebuffer(0, src_inverted ? h : 0, w, src_inverted ? 0 : h,
+	    0, dst_inverted ? h : 0, w, dst_inverted ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	if (scissored) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+}
+
+/* Allocate private texture storage and defer copying the mirrored IOSurface until needed. */
+static void
+mirror_to_texture(struct eagl *e, struct image *image)
+{
+	(void)e;
+	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format),
+	    image->width, image->height, 0, image->format, image->type, NULL);
+	image->need_mirror_blit = true;
+	image->seed = safe_surface_seed(image->surface);
+}
+
+static void
+flush_mirror_blit(struct eagl *e, struct image *image)
+{
+	if (image != NULL && image->need_mirror_blit && image->mirror != 0) {
+		image->need_mirror_blit = false;
+		blit_texture(e, image->mirror, image->texture, image->width, image->height, image->invert, false);
+	}
+}
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -853,25 +981,8 @@ target_to_surface(struct eagl *e, struct image *image)
 
 	image->drawn = false;
 	if (image->mirror != 0) {
-		GLint read = 0, draw = 0;
-
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
-		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
-		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
-		if (e->reader == 0) {
-			glGenFramebuffers(1, &e->reader);
-		}
-		if (e->writer == 0) {
-			glGenFramebuffers(1, &e->writer);
-		}
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
-		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
-		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
-		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
-		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+		blit_texture(e, image->texture, image->mirror, image->width, image->height, false, image->invert);
 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
 			IOSurfaceUnlock(surface, 0, NULL);
 		}
@@ -1387,6 +1498,7 @@ drawing(struct eagl *e)
 
 	frame_begin(e);
 	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL && image->target) {
+		flush_mirror_blit(e, image);
 		image->drawn = image->painted = true;
 		if (frame_lines && image->width >= 1000 && image->height >= 2000) {
 			/* the display's picture (a surface of its size): where this frame first draws into it */
@@ -1417,6 +1529,9 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		e->bound[e->unit] = texture;
 	}
+	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
+		flush_mirror_blit(e, image);
+	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL && !image->shared &&
 	    (!image->target ? safe_surface_seed(image->surface) != image->seed || surface_changed(e, image) :
 	    image->wrapped && !image->painted && surface_changed(e, image))) {
@@ -1431,6 +1546,22 @@ my_glClear(void *context, GLbitfield mask)
 	struct eagl *e = context;
 
 	EAGL_ENTER(e, 0x58);
+	if ((mask & GL_COLOR_BUFFER_BIT) != 0 && e->framebuffer != 0 && e->colour != 0) {
+		struct image *target_img = image_of(e, e->colour);
+		if (target_img != NULL && target_img->need_mirror_blit) {
+			bool full = !glIsEnabled(GL_SCISSOR_TEST);
+			if (!full) {
+				GLint box[4] = { 0, 0, 0, 0 };
+				glGetIntegerv(GL_SCISSOR_BOX, box);
+				full = box[0] <= 0 && box[1] <= 0 &&
+				    box[0] + box[2] >= target_img->width &&
+				    box[1] + box[3] >= target_img->height;
+			}
+			if (full) {
+				target_img->need_mirror_blit = false;
+			}
+		}
+	}
 	drawing(e);
 	e->clears++;
 	if (eagl_tracing) {
@@ -4222,7 +4353,9 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	 * around, to be shown): a texture that is not the surface's memory starts with what the surface holds.
 	 */
 	began = now_us();
-	if (surface_mirrored(e, image) || !surface_shared(e, image)) {
+	if (surface_mirrored(e, image)) {
+		mirror_to_texture(e, image);
+	} else if (!surface_shared(e, image)) {
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}
@@ -4249,6 +4382,13 @@ my_dealloc(id self, SEL selector)
 		for (unsigned i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
 			if (contexts[i] == e) {
 				contexts[i] = NULL;
+			}
+		}
+		if (e->gl != NULL && hakios_gl_make_current(e->gl)) {
+			for (unsigned i = 0; i < sizeof(e->mirror_cache) / sizeof(e->mirror_cache[0]); i++) {
+				if (e->mirror_cache[i].texture != 0) {
+					glDeleteTextures(1, &e->mirror_cache[i].texture);
+				}
 			}
 		}
 		if (current == e) {
@@ -4288,18 +4428,96 @@ my_IOSurfaceClientGetBulkAttachments(void *client, void *a1, void *a2, void *a3)
 	return (kern_return_t)0xe00002c7; /* kIOReturnUnsupported */
 }
 
+static void (*orig_ca_function_uniform)(void *ctx, unsigned index, size_t components,
+    size_t count, const float *values);
+
 static void
-hook_bulk_attachments(void)
+my_ca_function_uniform(void *ctx, unsigned index, size_t components, size_t count, const float *values)
 {
-	void *sym = dlsym(RTLD_DEFAULT, "IOSurfaceClientGetBulkAttachments");
+	if (ctx != NULL) {
+		uint8_t *state = *(uint8_t **)((char *)ctx + 0x10);
+		if (state != NULL) {
+			hakios_gl_function_values(ctx, state[0x10], index, components, count, values);
+		}
+	}
+	orig_ca_function_uniform(ctx, index, components, count, values);
+}
+
+static void *(*orig_display_allocate_surface)(void *display, uint32_t w, uint32_t h,
+    uint32_t fmt, uint32_t cp, uint32_t a5, uint32_t flags, uint64_t cs,
+    const void *name, bool no_alloc);
+static uint64_t surface_pool_hits, surface_pool_misses;
+
+static void *
+my_display_allocate_surface(void *display, uint32_t w, uint32_t h,
+    uint32_t fmt, uint32_t cp, uint32_t a5, uint32_t flags, uint64_t cs,
+    const void *name, bool no_alloc)
+{
+	uint32_t use_cp = (cp == 0) ? 2 : cp;
+
+	/*
+	 * QuartzCore requests 'b3a8' (0x62336138) with color_primaries=0, whereas
+	 * IOMFBDisplay::create_surface materializes 'BGRA' (0x42475241) surfaces
+	 * whose IOSurface::color_primaries() defaults to 2, and QuartzCore's
+	 * fallback helper leaves 'b3a8' unchanged for mode 0. Probe the Display
+	 * pool first with ('BGRA', cp=2, no_alloc=true) before allocating.
+	 */
+	if (fmt == 0x62336138u && !no_alloc) {
+		void *reused = orig_display_allocate_surface(display, w, h, 0x42475241u,
+		    use_cp, a5, flags, cs, name, true);
+		if (reused != NULL) {
+			uint64_t hits = __atomic_add_fetch(&surface_pool_hits, 1, __ATOMIC_RELAXED);
+			if (hits <= 4 || (hits % 1000) == 0) {
+				say("hakios-gl: display surface pool hit #%llu (%ux%u 'b3a8'->'BGRA' cp=%u) -> %p\n",
+				    (unsigned long long)hits, w, h, use_cp, reused);
+			}
+			return reused;
+		}
+		uint64_t misses = __atomic_add_fetch(&surface_pool_misses, 1, __ATOMIC_RELAXED);
+		if (misses <= 6 || (misses % 500) == 0) {
+			say("hakios-gl: display surface pool miss #%llu (%ux%u 'b3a8' cp=%u)\n",
+			    (unsigned long long)misses, w, h, use_cp);
+		}
+	}
+	return orig_display_allocate_surface(display, w, h, fmt, use_cp, a5, flags, cs, name, no_alloc);
+}
+
+static void
+hook_runtime_symbols(void)
+{
 	void *ek = dlopen("/usr/lib/libellekit.dylib", RTLD_LAZY);
 	void (*hook_fn)(void *, void *, void **) = ek ? dlsym(ek, "MSHookFunction") : NULL;
-	if (sym != NULL && hook_fn != NULL) {
+	void *(*get_img)(const char *) = ek ? dlsym(ek, "MSGetImageByName") : NULL;
+	void *(*find_sym)(void *, const char *) = ek ? dlsym(ek, "MSFindSymbol") : NULL;
+	void *bulk = dlsym(RTLD_DEFAULT, "IOSurfaceClientGetBulkAttachments");
+
+	if (bulk != NULL && hook_fn != NULL) {
 		void *orig = NULL;
-		hook_fn(sym, (void *)my_IOSurfaceClientGetBulkAttachments, &orig);
-		say("hakios-gl: hooked IOSurfaceClientGetBulkAttachments (%p)\n", sym);
+		hook_fn(bulk, (void *)my_IOSurfaceClientGetBulkAttachments, &orig);
+		say("hakios-gl: hooked IOSurfaceClientGetBulkAttachments (%p)\n", bulk);
 	} else {
-		say("hakios-gl: bulk hook skipped (sym=%p ek=%p fn=%p)\n", sym, ek, (void *)hook_fn);
+		say("hakios-gl: bulk hook skipped (sym=%p ek=%p fn=%p)\n", bulk, ek, (void *)hook_fn);
+	}
+
+	if (strcmp(getprogname(), "backboardd") == 0 && hook_fn != NULL && get_img != NULL && find_sym != NULL) {
+		const char *qc_path = "/System/Library/Frameworks/QuartzCore.framework/QuartzCore";
+		void *qc = get_img(qc_path);
+		void *fn_sym = qc ? find_sym(qc, "__ZN2CA3OGL9GLContext16function_uniformEjmmPKf") : NULL;
+		if (fn_sym != NULL) {
+			hook_fn(fn_sym, (void *)my_ca_function_uniform, (void **)&orig_ca_function_uniform);
+			say("hakios-gl: hooked GLContext::function_uniform (%p)\n", fn_sym);
+		} else {
+			say("hakios-gl: GLContext::function_uniform not found (qc=%p)\n", qc);
+		}
+		if (pool_display_surfaces) {
+			void *alloc_sym = qc ? find_sym(qc, "__ZN2CA12WindowServer7Display16allocate_surfaceEjjjjNS0_21SurfaceColorPrimariesEjyPK10__CFStringb") : NULL;
+			if (alloc_sym != NULL) {
+				hook_fn(alloc_sym, (void *)my_display_allocate_surface, (void **)&orig_display_allocate_surface);
+				say("hakios-gl: hooked Display::allocate_surface (%p)\n", alloc_sym);
+			} else {
+				say("hakios-gl: Display::allocate_surface not found (qc=%p)\n", qc);
+			}
+		}
 	}
 }
 
@@ -4451,6 +4669,7 @@ install(void)
 		}
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
+		pool_display_surfaces = strstr(arguments, "glpool=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;
@@ -4495,7 +4714,7 @@ install(void)
 		}
 		replaced++;
 	}
-	hook_bulk_attachments();
+	hook_runtime_symbols();
 	say("hakios-gl: %u of %zu methods of EAGLContext are ours; OpenGL ES by %s\n", replaced,
 	    sizeof(methods) / sizeof(methods[0]), hakios_gl_library());
 }
