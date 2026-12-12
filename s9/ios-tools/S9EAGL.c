@@ -4238,6 +4238,28 @@ display_waits(void)
 	return waits;
 }
 
+static kern_return_t
+my_IOSurfaceClientGetBulkAttachments(void *client, void *a1, void *a2, void *a3)
+{
+	(void)client; (void)a1; (void)a2; (void)a3;
+	return (kern_return_t)0xe00002c7; /* kIOReturnUnsupported */
+}
+
+static void
+hook_bulk_attachments(void)
+{
+	void *sym = dlsym(RTLD_DEFAULT, "IOSurfaceClientGetBulkAttachments");
+	void *ek = dlopen("/usr/lib/libellekit.dylib", RTLD_LAZY);
+	void (*hook_fn)(void *, void *, void **) = ek ? dlsym(ek, "MSHookFunction") : NULL;
+	if (sym != NULL && hook_fn != NULL) {
+		void *orig = NULL;
+		hook_fn(sym, (void *)my_IOSurfaceClientGetBulkAttachments, &orig);
+		say("hakios-gl: hooked IOSurfaceClientGetBulkAttachments (%p)\n", sym);
+	} else {
+		say("hakios-gl: bulk hook skipped (sym=%p ek=%p fn=%p)\n", sym, ek, (void *)hook_fn);
+	}
+}
+
 __attribute__((constructor)) static void
 install(void)
 {
@@ -4430,6 +4452,7 @@ install(void)
 		}
 		replaced++;
 	}
+	hook_bulk_attachments();
 	say("hakios-gl: %u of %zu methods of EAGLContext are ours; OpenGL ES by %s\n", replaced,
 	    sizeof(methods) / sizeof(methods[0]), hakios_gl_library());
 }
