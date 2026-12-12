@@ -332,7 +332,7 @@
 +
 +   if (gpu_fd < 0 || hakios_drm_surface(gpu_fd, &s) != 0)
 +      return NULL;
-+   if ((s.pixel_format != 0x42475241 /* 'BGRA' */ && s.pixel_format != 0x62336138 /* 'b3a8' */) || s.planes != 0)
++   if ((s.pixel_format != 0x42475241 /* 'BGRA' */ || s.planes != 0) && s.pixel_format != 0x62336138 /* 'b3a8' */)
 +      return NULL;
 +   /* (the surface comes in as Linux's buffers come in by file descriptor: see hakios-drm) */
 +   templ.width0 = s.width;
