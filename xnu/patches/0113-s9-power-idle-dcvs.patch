@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_adreno.c b/bsd/dev/sweet_adreno.c
-index 467d367..95f4d5e 100644
+index 467d367..598e67c 100644
 --- a/bsd/dev/sweet_adreno.c
 +++ b/bsd/dev/sweet_adreno.c
 @@ -29,10 +29,23 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -42,56 +42,7 @@ index 467d367..95f4d5e 100644
  static uint32_t cb_ctx_off;
  static uint32_t ring_words, ring_mask, ring_at;
  static uint32_t saved_rb_lo, saved_rb_hi, saved_rb_cntl, saved_sqe_lo, saved_sqe_hi;
-@@ -135,6 +155,48 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_exact, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_e
- SYSCTL_QUAD(_kern, OID_AUTO, sweet_gpu_recoveries, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_recoveries,
-     "S9: Adreno CP/RBBM fault recoveries");
- 
-+static int
-+sysctl_sweet_gpu_freq SYSCTL_HANDLER_ARGS
-+{
-+#pragma unused(oidp, arg1, arg2)
-+	static const uint32_t mhz[8] = { 0, 257, 342, 414, 520, 596, 675, 710 };
-+	uint32_t pm = gpucc_va ? rd32(gpucc_va, GPUCC_PLL0_MODE) : 0;
-+	uint32_t pl = gpucc_va ? rd32(gpucc_va, GPUCC_PLL0_L_VAL) : 0;
-+	uint32_t lv = __atomic_load_n(&gpu_cur_level, __ATOMIC_RELAXED);
-+	char buf[128];
-+	snprintf(buf, sizeof(buf), "level %u (%u MHz) pll_l=0x%x mode=0x%x ret=0x%x",
-+	    lv, lv < 8 ? mhz[lv] : 0, pl & 0xffU, pm,
-+	    __atomic_load_n(&gpu_last_dcvs_ret, __ATOMIC_RELAXED));
-+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
-+}
-+
-+SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_freq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-+    0, 0, sysctl_sweet_gpu_freq, "A", "S9: current Adreno 630 GMU perf level and PLL0 status");
-+
-+static int
-+sysctl_sweet_gpu_level SYSCTL_HANDLER_ARGS
-+{
-+#pragma unused(oidp, arg1, arg2)
-+	int v = __atomic_load_n(&gpu_level_override, __ATOMIC_RELAXED), changed = 0;
-+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
-+	if (err || !changed) {
-+		return err;
-+	}
-+	if (v != -1 && (v < 1 || v > 7)) {
-+		return EINVAL;
-+	}
-+	__atomic_store_n(&gpu_level_override, v, __ATOMIC_RELAXED);
-+	if (v >= 1) {
-+		(void)sweet_adreno_set_level((uint32_t)v);
-+	} else {
-+		sweet_power_recheck();
-+	}
-+	return 0;
-+}
-+
-+SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-+    0, 0, sysctl_sweet_gpu_level, "I", "S9: -1 = auto DCVS, 1..7 = lock Adreno perf level");
-+
- static struct {
- 	uint64_t start, size;
- } gpu_free[1024];
-@@ -332,7 +394,16 @@ sweet_adreno_init(void)
+@@ -332,7 +352,16 @@ sweet_adreno_init(void)
  		return false;
  	}
  
@@ -108,7 +59,7 @@ index 467d367..95f4d5e 100644
  	gpu3d_va = ml_io_map(GPU3D_PHYS, 0x10000);
  	smmu_va = ml_io_map(SMMU_PHYS, 0x10000);
  	ring_va = ml_io_map((vm_offset_t)h->ring_pa, (vm_size_t)h->ring_bytes);
-@@ -669,12 +740,68 @@ sweet_adreno_wait_for_display(uint32_t fence, uint64_t ms)
+@@ -669,12 +698,110 @@ sweet_adreno_wait_for_display(uint32_t fence, uint64_t ms)
  	}
  }
  
@@ -166,6 +117,48 @@ index 467d367..95f4d5e 100644
 +	}
 +	return ack;
 +}
++
++static int
++sysctl_sweet_gpu_freq SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	static const uint32_t mhz[8] = { 0, 257, 342, 414, 520, 596, 675, 710 };
++	uint32_t pm = gpucc_va ? rd32(gpucc_va, GPUCC_PLL0_MODE) : 0;
++	uint32_t pl = gpucc_va ? rd32(gpucc_va, GPUCC_PLL0_L_VAL) : 0;
++	uint32_t lv = __atomic_load_n(&gpu_cur_level, __ATOMIC_RELAXED);
++	char buf[128];
++	snprintf(buf, sizeof(buf), "level %u (%u MHz) pll_l=0x%x mode=0x%x ret=0x%x",
++	    lv, lv < 8 ? mhz[lv] : 0, pl & 0xffU, pm,
++	    __atomic_load_n(&gpu_last_dcvs_ret, __ATOMIC_RELAXED));
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_freq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_freq, "A", "S9: current Adreno 630 GMU perf level and PLL0 status");
++
++static int
++sysctl_sweet_gpu_level SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int v = __atomic_load_n(&gpu_level_override, __ATOMIC_RELAXED), changed = 0;
++	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (err || !changed) {
++		return err;
++	}
++	if (v != -1 && (v < 1 || v > 7)) {
++		return EINVAL;
++	}
++	__atomic_store_n(&gpu_level_override, v, __ATOMIC_RELAXED);
++	if (v >= 1) {
++		(void)sweet_adreno_set_level((uint32_t)v);
++	} else {
++		sweet_power_recheck();
++	}
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_level, "I", "S9: -1 = auto DCVS, 1..7 = lock Adreno perf level");
 +
  uint32_t
  sweet_adreno_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
