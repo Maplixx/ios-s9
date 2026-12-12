@@ -814,6 +814,8 @@ surface_to_texture(struct eagl *e, struct image *image)
 static void
 target_to_surface(struct eagl *e, struct image *image)
 {
+	static int logged;
+	if (logged++ < 4) say("hakios-gl: target_to_surface enter %d x %d\n", image->width, image->height);
 	IOSurfaceRef surface = image->surface;
 	size_t row = IOSurfaceGetBytesPerRow(surface);
 	uint8_t *base;
@@ -1201,6 +1203,8 @@ static void frame_functions(struct eagl *e);
 static void
 frame_end(struct eagl *e, bool finished)
 {
+	static int logged;
+	if (logged++ < 4) say("hakios-gl: frame_end enter finished=%d\n", finished);
 	static unsigned unfollowed;
 	uint64_t before, waited, after;
 	unsigned copied = 0, in_place = 0;
