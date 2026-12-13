@@ -10,7 +10,7 @@
  
  SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_exact, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_exact, 0,
 --- a/iokit/Kernel/arm/SweetGPU.cpp	2026-12-12 21:17:08.594356750 -0300
-+++ b/iokit/Kernel/arm/SweetGPU.cpp	2026-12-12 21:21:26.027405531 -0300
++++ b/iokit/Kernel/arm/SweetGPU.cpp	2026-12-12 21:45:41.105821121 -0300
 @@ -147,11 +147,11 @@
  #define GPU_PATIENCE_MS     5000
  #define GPU_ASK_AGAIN_US    200
@@ -51,7 +51,45 @@
  	uint32_t flags;
  	uint64_t since;
  };
-@@ -409,8 +411,9 @@
+@@ -308,9 +310,9 @@
+ 	uint32_t fNextBuffer;
+ 	uint32_t fBufferCount;
+ 	uint64_t fBufferBytes;
+-	struct gpu_kept fKept[GPU_KEPT];
++	struct gpu_kept *fKept;
+ 	uint64_t fKeptBytes;
+-	struct gpu_left fLeft[GPU_LEFT];
++	struct gpu_left *fLeft;
+ 	uint32_t fLeftCount;
+ 	uint32_t fNextQueue;
+ 	uint32_t fStrangers;
+@@ -358,7 +360,24 @@
+ 		return false;
+ 	}
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+-	return fBuffers != NULL;
++	fKept = IONewZero(struct gpu_kept, GPU_KEPT);
++	fLeft = IONewZero(struct gpu_left, GPU_LEFT);
++	if (fBuffers == NULL || fKept == NULL || fLeft == NULL) {
++		if (fBuffers != NULL) {
++			IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
++			fBuffers = NULL;
++		}
++		if (fKept != NULL) {
++			IODelete(fKept, struct gpu_kept, GPU_KEPT);
++			fKept = NULL;
++		}
++		if (fLeft != NULL) {
++			IODelete(fLeft, struct gpu_left, GPU_LEFT);
++			fLeft = NULL;
++		}
++		return false;
++	}
++	return true;
+ }
+ 
+ void
+@@ -409,8 +428,9 @@
  	slot->surface = NULL;
  	slot->client = false;
  	slot->refs = 0;
@@ -62,7 +100,7 @@
  
  	bool busy = sweet_adreno_ready() && b->fence != 0 && !sweet_adreno_done(b->fence);
  	if (busy && fLeftCount == GPU_LEFT) {
-@@ -423,6 +426,7 @@
+@@ -423,6 +443,7 @@
  		left->client = b->client;
  		left->address = b->address;
  		left->size = b->size;
@@ -70,7 +108,7 @@
  		left->fence = b->fence;
  		left->flags = b->flags;
  		return;
-@@ -435,12 +439,12 @@
+@@ -435,12 +456,12 @@
  			b->surface->retain();
  		}
  	} else if (b->surface == NULL && !b->client && sweet_adreno_ready() &&
@@ -87,7 +125,7 @@
  	}
  	if (!busy && b->client && b->memory != NULL) {
  		b->memory->complete();
-@@ -462,13 +466,14 @@
+@@ -462,13 +483,14 @@
  			i++;
  			continue;
  		}
@@ -106,7 +144,29 @@
  		}
  		if (left->client && left->memory != NULL) {
  			left->memory->complete();
-@@ -519,8 +524,9 @@
+@@ -497,8 +519,10 @@
+ 			}
+ 		}
+ 		reap();
+-		for (uint32_t i = 0; i < GPU_KEPT; i++) {
+-			dropKept(&fKept[i]);
++		if (fKept != NULL) {
++			for (uint32_t i = 0; i < GPU_KEPT; i++) {
++				dropKept(&fKept[i]);
++			}
+ 		}
+ 		IOLockUnlock(gGPULock);
+ 	}
+@@ -511,7 +535,7 @@
+ void
+ SweetGPUUserClient::free(void)
+ {
+-	if (fLeftCount > 0) {
++	if (fLeft != NULL && fLeftCount > 0) {
+ 		IOLockLock(gGPULock);
+ 		for (uint32_t i = 0; i < fLeftCount; i++) {
+ 			struct gpu_left *left = &fLeft[i];
+@@ -519,8 +543,9 @@
  				if (left->fence != 0 && !sweet_adreno_done(left->fence)) {
  					gpuWait(left->fence, 500);
  				}
@@ -118,7 +178,27 @@
  			}
  			if (left->client && left->memory != NULL) {
  				left->memory->complete();
-@@ -583,6 +589,7 @@
+@@ -531,6 +556,19 @@
+ 		fLeftCount = 0;
+ 		IOLockUnlock(gGPULock);
+ 	}
++	if (fKept != NULL) {
++		IOLockLock(gGPULock);
++		for (uint32_t i = 0; i < GPU_KEPT; i++) {
++			dropKept(&fKept[i]);
++		}
++		IOLockUnlock(gGPULock);
++		IODelete(fKept, struct gpu_kept, GPU_KEPT);
++		fKept = NULL;
++	}
++	if (fLeft != NULL) {
++		IODelete(fLeft, struct gpu_left, GPU_LEFT);
++		fLeft = NULL;
++	}
+ 	if (fBuffers != NULL) {
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+@@ -583,6 +621,7 @@
  		return NULL;
  	}
  	b->size = size;
@@ -126,7 +206,7 @@
  	b->flags = flags;
  	b->refs = 1;
  	b->seed = 0;
-@@ -603,21 +610,21 @@
+@@ -603,21 +642,21 @@
  		return;
  	}
  	if (sweet_adreno_ready()) {
@@ -153,7 +233,7 @@
  	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
  		return false;
  	}
-@@ -631,18 +638,21 @@
+@@ -631,18 +670,21 @@
  				oldest = &fKept[i];
  			}
  		}
@@ -178,7 +258,7 @@
  	return true;
  }
  
-@@ -650,13 +660,19 @@
+@@ -650,13 +692,19 @@
  SweetGPUUserClient::gemNew(struct msm_gem_new *request)
  {
  	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
@@ -198,7 +278,7 @@
  	struct gpu_kept *found = NULL;
  	uint64_t old;
  	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
-@@ -665,8 +681,10 @@
+@@ -665,8 +713,10 @@
  		if (k->memory != NULL && began - k->since > old) {
  			dropKept(k);
  		}
@@ -211,7 +291,7 @@
  			found = k;
  		}
  	}
-@@ -678,15 +696,16 @@
+@@ -678,15 +728,16 @@
  			b->memory = found->memory;
  			b->kernel = found->kernel;
  			b->address = found->address;
@@ -231,7 +311,7 @@
  			IOLockUnlock(gGPULock);
  			return kIOReturnSuccess;
  		}
-@@ -695,18 +714,21 @@
+@@ -695,18 +746,21 @@
  
  	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
  	    kIODirectionInOut | kIOMemoryKernelUserShared | (gGPUCached ? 0 : kIOMapWriteCombineCache),
@@ -256,7 +336,7 @@
  	if (b != NULL) {
  		b->memory = memory;
  		b->kernel = (uint8_t *)kptr;
-@@ -1020,9 +1042,25 @@
+@@ -1020,9 +1074,25 @@
  		break;
  	case kMsmGemCpuPrep:
  		IOLockLock(gGPULock);
