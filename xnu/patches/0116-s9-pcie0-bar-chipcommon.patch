@@ -1,0 +1,447 @@
+diff --git a/bsd/dev/sweet_pcie.c b/bsd/dev/sweet_pcie.c
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -77,6 +77,9 @@
+ #define PCIE0_ELBI_OFF                  0x00000f20u
+ #define PCIE0_CONF_PA                   0x60100000u     /* Outbound Type-0 CFG window */
+ #define PCIE0_CONF_SIZE                 0x00002000u
++#define PCIE0_BARS_PA                   0x60300000u     /* Outbound MEM window (13 MiB) */
++#define PCIE0_BARS_SIZE                 0x00d00000u
++#define PCIE0_BARS_END                  (PCIE0_BARS_PA + PCIE0_BARS_SIZE)
+ 
+ /* PARF register offsets (zto-kernel.img msm_pcie_enable) */
+ #define PARF_SYS_CTRL                   0x0000u
+@@ -100,10 +103,18 @@
+ #define PCIE_CFG_CMD_STS                0x0004u
+ #define PCIE_CFG_REV_CLASS              0x0008u
+ #define PCIE_CFG_BAR0                   0x0010u
++#define PCIE_CFG_BAR0_HI                0x0014u
+ #define PCIE_CFG_BAR2                   0x0018u
++#define PCIE_CFG_BAR2_HI                0x001cu
+ #define PCIE_RC_BUS_NUM                 0x0018u
++#define PCIE_RC_MEM_BASE_LIMIT          0x0020u
++#define PCIE_RC_PREF_BASE_LIMIT         0x0024u
+ #define PCIE_RC_LINK_CTL_STS            0x0080u
+ 
++#define BRCM_PCI_BAR0_WIN               0x0080u
++#define BRCM_PCI_BAR0_WIN2              0x0070u
++#define BRCM_SI_ENUM_BASE               0x18000000u
++
+ #define DWC_IATU_VIEWPORT               0x0900u
+ #define DWC_IATU_CR1                    0x0904u
+ #define DWC_IATU_CR2                    0x0908u
+@@ -113,10 +124,11 @@
+ #define DWC_IATU_LTAR                   0x0918u
+ #define DWC_IATU_UTAR                   0x091cu
+ 
++#define IATU_TYPE_MEM                   0x0u
+ #define IATU_TYPE_CFG0                  0x4u
+ #define IATU_REGION_EN                  (1u << 31)
+ 
+-/* Exact SM-G9600 qcom,phy-sequence (86 triples) + qcom,phy-sequence-override (0x9d8 = 0xcc) */
++/* Exact SM-G9600 qcom,phy-sequence (88 triples) + qcom,phy-sequence-override (0x9d8 = 0xcc) */
+ struct sweet_phy_step {
+ 	uint16_t off;
+ 	uint8_t  val;
+@@ -178,54 +190,103 @@
+ static bool
+ pcie_wait_mask(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us)
+ {
+-	for (uint32_t us = 0; us <= timeout_us; us += 10) {
++	for (uint32_t t = 0; t <= timeout_us; t += 10) {
+ 		if ((pcie_rd(base, off) & mask) == want) {
+ 			return true;
+ 		}
+ 		delay(10);
+ 	}
+-	return false;
++	return (pcie_rd(base, off) & mask) == want;
+ }
+ 
+ static int
+-pcie_rcg_cxo_enable(vm_offset_t gcc, uint32_t cmd_off)
++pcie_cbcr_on(vm_offset_t gcc, uint32_t vote_reg, uint32_t vote_bit, uint32_t cbcr_reg)
+ {
+-	uint32_t cmd = pcie_rd(gcc, cmd_off);
+-	if ((cmd & (1u << 31)) == 0) {
+-		return 0; /* already running */
+-	}
+-	/* SRC_SEL = 0 (bi_tcxo / 19.2 MHz), HID_DIV = 0 (bypass) */
+-	pcie_wr(gcc, cmd_off + 4u, 0);
+-	pcie_wr(gcc, cmd_off, cmd | 1u);
+-	return pcie_wait_mask(gcc, cmd_off, 1u, 0u, 10000) ? 0 : ETIMEDOUT;
++	pcie_rmw(gcc, vote_reg, 0u, vote_bit);
++	if (!pcie_wait_mask(gcc, cbcr_reg, (1u << 31), 0u, 20000)) {
++		return ETIMEDOUT;
++	}
++	return 0;
+ }
+ 
+ static int
+-pcie_cbcr_on(vm_offset_t gcc, uint32_t reg_off, uint32_t set_mask, uint32_t status_off)
++pcie_rcg_cxo_enable(vm_offset_t gcc, uint32_t cmd_rcgr_off)
+ {
+-	pcie_rmw(gcc, reg_off, 0u, set_mask);
+-	return pcie_wait_mask(gcc, status_off, (1u << 31), 0u, 20000) ? 0 : ETIMEDOUT;
++	/* Parent 0 (XO/CXO 19.2MHz), div 1:1 (HID_DIV=0 -> CFG_RCGR=0). */
++	pcie_wr(gcc, cmd_rcgr_off + 4u, 0u);
++	pcie_rmw(gcc, cmd_rcgr_off, 0u, 1u); /* UPDATE */
++	if (!pcie_wait_mask(gcc, cmd_rcgr_off, 1u, 0u, 10000)) {
++		return ETIMEDOUT;
++	}
++	return 0;
+ }
+ 
+ static void
+-pcie_tlmm_out(vm_offset_t gpio_va, uint32_t pull, bool high)
++pcie_tlmm_out(vm_offset_t pin_va, uint32_t pull, bool high)
+ {
+-	pcie_wr(gpio_va, TLMM_IO_OFF, high ? TLMM_IO_OUT : 0u);
+-	pcie_wr(gpio_va, TLMM_CFG_OFF, TLMM_OE | TLMM_DRV_2MA | TLMM_FUNC(0) | (pull & 3u));
++	uint32_t cfg = TLMM_DRV_2MA | TLMM_OE | TLMM_FUNC(0) | (pull & 3u);
++	pcie_wr(pin_va, TLMM_IO_OFF, high ? TLMM_IO_OUT : 0u);
++	pcie_wr(pin_va, TLMM_CFG_OFF, cfg);
+ }
+ 
+ static void
+-pcie_tlmm_in(vm_offset_t gpio_va, uint32_t func, uint32_t pull)
++pcie_tlmm_in(vm_offset_t pin_va, uint32_t func, uint32_t pull)
+ {
+-	pcie_wr(gpio_va, TLMM_CFG_OFF, TLMM_DRV_2MA | TLMM_FUNC(func) | (pull & 3u));
++	uint32_t cfg = TLMM_DRV_2MA | TLMM_FUNC(func) | (pull & 3u);
++	pcie_wr(pin_va, TLMM_CFG_OFF, cfg);
+ }
+ 
+-static volatile UInt32 g_pcie0_busy = 0;
++static void
++pcie_iatu_set_outbound(vm_offset_t dm_core, uint32_t region, uint32_t type,
++    uint32_t cpu_base, uint32_t cpu_limit, uint32_t pci_target)
++{
++	pcie_wr(dm_core, DWC_IATU_VIEWPORT, region);
++	pcie_wr(dm_core, DWC_IATU_CR1, type);
++	pcie_wr(dm_core, DWC_IATU_CR2, 0u);
++	pcie_wr(dm_core, DWC_IATU_LBAR, cpu_base);
++	pcie_wr(dm_core, DWC_IATU_UBAR, 0u);
++	pcie_wr(dm_core, DWC_IATU_LAR, cpu_limit);
++	pcie_wr(dm_core, DWC_IATU_LTAR, pci_target);
++	pcie_wr(dm_core, DWC_IATU_UTAR, 0u);
++	pcie_wr(dm_core, DWC_IATU_CR2, IATU_REGION_EN);
++}
++
++static uint32_t
++pcie_bar_size(vm_offset_t conf, uint32_t bar_off, bool *is_64)
++{
++	uint32_t orig_lo = pcie_rd(conf, bar_off);
++	*is_64 = ((orig_lo & 0x6u) == 0x4u);
++	pcie_wr(conf, bar_off, 0xffffffffu);
++	uint32_t mask_lo = pcie_rd(conf, bar_off);
++	if (*is_64) {
++		pcie_wr(conf, bar_off + 4u, 0xffffffffu);
++		(void)pcie_rd(conf, bar_off + 4u);
++		pcie_wr(conf, bar_off + 4u, 0u);
++	}
++	pcie_wr(conf, bar_off, orig_lo);
++	if (mask_lo == 0u || mask_lo == 0xffffffffu) {
++		return 0u;
++	}
++	uint32_t m = mask_lo & ~0xfu;
++	if (m == 0u) {
++		return 0u;
++	}
++	return (~m) + 1u;
++}
++
++static uint32_t
++pcie_align_up(uint32_t v, uint32_t align)
++{
++	if (align <= 1u) {
++		return v;
++	}
++	return (v + align - 1u) & ~(align - 1u);
++}
+ 
++/* Cached probe state exposed via kern.sweet_wifi_status */
+ static struct {
+ 	int      probed;
+ 	int      err;
+-	char     step[32];
+ 	uint32_t gdsc;
+ 	uint32_t phy_st;
+ 	uint32_t elbi_stts;
+@@ -235,17 +296,121 @@
+ 	uint32_t ep_class;
+ 	uint32_t ep_bar0;
+ 	uint32_t ep_bar2;
+-	char     summary[240];
++	uint32_t bar0_size;
++	uint32_t bar2_size;
++	uint32_t cc_id;
++	uint32_t cc_caps;
++	uint32_t otp_st;
++	char     step[24];
++	char     summary[320];
+ } g_pcie0 = {
++	.probed = 0,
++	.err = 0,
+ 	.step = "idle",
+ 	.summary = "idle",
+ };
+ 
++static volatile UInt32 g_pcie0_busy = 0;
++
++static void
++sweet_pcie0_dump_bcm_info(vm_offset_t conf, vm_offset_t bar0_va)
++{
++	uint32_t bar0_win = pcie_rd(conf, BRCM_PCI_BAR0_WIN);
++	uint32_t bar0_win2 = pcie_rd(conf, BRCM_PCI_BAR0_WIN2);
++	pcie_wr(conf, BRCM_PCI_BAR0_WIN, BRCM_SI_ENUM_BASE);
++	uint32_t bar0_win_set = pcie_rd(conf, BRCM_PCI_BAR0_WIN);
++
++	uint32_t cc_id = pcie_rd(bar0_va, 0x000u);
++	uint32_t cc_caps = pcie_rd(bar0_va, 0x004u);
++	uint32_t cc_corest = pcie_rd(bar0_va, 0x008u);
++	uint32_t cc_otpst = pcie_rd(bar0_va, 0x010u);
++	uint32_t cc_otpctl = pcie_rd(bar0_va, 0x014u);
++	uint32_t cc_otpctl1 = pcie_rd(bar0_va, 0x018u);
++	uint32_t cc_otplayout = pcie_rd(bar0_va, 0x01cu);
++	uint32_t cc_chipst = pcie_rd(bar0_va, 0x02cu);
++	uint32_t cc_eromp = pcie_rd(bar0_va, 0x0fcu);
++	uint32_t cc_sromctl = pcie_rd(bar0_va, 0x190u);
++	uint32_t cc_pmucap = (cc_caps & (1u << 28)) ? pcie_rd(bar0_va, 0x604u) : 0u;
++
++	g_pcie0.cc_id = cc_id;
++	g_pcie0.cc_caps = cc_caps;
++	g_pcie0.otp_st = cc_otpst;
++
++	uint32_t chip = cc_id & 0xffffu;
++	uint32_t rev = (cc_id >> 16) & 0xfu;
++	uint32_t pkg = (cc_id >> 20) & 0xfu;
++	uint32_t bus = (cc_id >> 28) & 0xfu;
++
++	printf("SWEET BCM4361: win=0x%08x->0x%08x win2=0x%08x cc_id=0x%08x (chip=0x%04x rev=%u pkg=%u bus=%u)\n",
++	    bar0_win, bar0_win_set, bar0_win2, cc_id, chip, rev, pkg, bus);
++	printf("SWEET BCM4361: caps=0x%08x pmu=0x%08x chipst=0x%08x corest=0x%08x otp=[st=0x%08x ctl=0x%08x ctl1=0x%08x lay=0x%08x srom=0x%08x] erom=0x%08x\n",
++	    cc_caps, cc_pmucap, cc_chipst, cc_corest,
++	    cc_otpst, cc_otpctl, cc_otpctl1, cc_otplayout, cc_sromctl,
++	    cc_eromp);
++
++	/* Dump OTP/SROM shadow (0x800..0x83c) if ChipCommon reports SPROM/OTP present */
++	if (cc_id != 0xffffffffu && cc_id != 0u) {
++		uint32_t sh[8];
++		for (uint32_t i = 0; i < 8; i++) {
++			sh[i] = pcie_rd(bar0_va, 0x800u + i * 4u);
++		}
++		printf("SWEET BCM4361: shadow[0..7]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
++		    sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], sh[6], sh[7]);
++
++		/* Scan AI EROM if present (typically 0x18100000) to enumerate cores */
++		if (bus == 1u && cc_eromp >= 0x18000000u && cc_eromp < 0x19000000u) {
++			uint32_t erom_page = cc_eromp & ~0xfffu;
++			uint32_t off = (cc_eromp & 0xfffu) / 4u;
++			pcie_wr(conf, BRCM_PCI_BAR0_WIN, erom_page);
++			uint32_t cur_cid = 0, cur_mfg = 0, cur_rev = 0;
++			int printed = 0;
++			for (uint32_t n = 0; n < 256; n++) {
++				if (off >= 1024u) {
++					erom_page += 0x1000u;
++					pcie_wr(conf, BRCM_PCI_BAR0_WIN, erom_page);
++					off = 0u;
++				}
++				uint32_t w = pcie_rd(bar0_va, off * 4u);
++				off++;
++				if (w == 0u || w == 0xffffffffu) {
++					continue;
++				}
++				if ((w & 0xfu) == 0xfu) {
++					break; /* ER_END */
++				}
++				if ((w & 0x7u) == 0x1u) {
++					/* Component ID A + followed by ID B */
++					cur_mfg = (w >> 20) & 0xfffu;
++					cur_cid = (w >> 8) & 0xfffu;
++					if (off >= 1024u) {
++						erom_page += 0x1000u;
++						pcie_wr(conf, BRCM_PCI_BAR0_WIN, erom_page);
++						off = 0u;
++					}
++					uint32_t wb = pcie_rd(bar0_va, off * 4u);
++					off++;
++					cur_rev = (wb >> 24) & 0xffu;
++				} else if ((w & 0x7u) == 0x5u && printed < 16) {
++					uint32_t addr = w & ~0xfffu;
++					uint32_t tp = (w >> 6) & 0x3u;
++					if (tp == 0u || tp == 2u) {
++						printf("SWEET BCM4361 EROM: mfg=0x%03x cid=0x%03x rev=%u type=%u base=0x%08x\n",
++						    cur_mfg, cur_cid, cur_rev, tp, addr);
++						printed++;
++					}
++				}
++			}
++			pcie_wr(conf, BRCM_PCI_BAR0_WIN, BRCM_SI_ENUM_BASE);
++		}
++	}
++}
++
+ static int
+ sweet_pcie0_probe_run(void)
+ {
+ 	static vm_offset_t gcc, parf, phy, dm_core, conf;
+ 	static vm_offset_t g_perst, g_clkreq, g_wake, g_wlan_en, g_host_wake;
++	static vm_offset_t bars_va;
+ 
+ 	if (!OSCompareAndSwap(0, 1, &g_pcie0_busy)) {
+ 		return EBUSY;
+@@ -257,6 +422,11 @@
+ 	g_pcie0.ep_class = 0;
+ 	g_pcie0.ep_bar0 = 0;
+ 	g_pcie0.ep_bar2 = 0;
++	g_pcie0.bar0_size = 0;
++	g_pcie0.bar2_size = 0;
++	g_pcie0.cc_id = 0;
++	g_pcie0.cc_caps = 0;
++	g_pcie0.otp_st = 0;
+ 
+ 	if (!gcc) {
+ 		gcc = ml_io_map(PCIE_GCC_PA, PCIE_GCC_SIZE);
+@@ -264,13 +434,14 @@
+ 		phy = ml_io_map(PCIE0_PHY_PA, PCIE0_PHY_SIZE);
+ 		dm_core = ml_io_map(PCIE0_DM_CORE_PA, PCIE0_DM_CORE_SIZE);
+ 		conf = ml_io_map(PCIE0_CONF_PA, PCIE0_CONF_SIZE);
++		bars_va = ml_io_map(PCIE0_BARS_PA, PCIE0_BARS_SIZE);
+ 		g_perst = ml_io_map(TLMM_GPIO35_PERST_PA, 0x1000);
+ 		g_clkreq = ml_io_map(TLMM_GPIO36_CLKREQ_PA, 0x1000);
+ 		g_wake = ml_io_map(TLMM_GPIO37_WAKE_PA, 0x1000);
+ 		g_wlan_en = ml_io_map(TLMM_GPIO99_WLAN_EN_PA, 0x1000);
+ 		g_host_wake = ml_io_map(TLMM_GPIO116_HOST_WAKE_PA, 0x1000);
+ 	}
+-	if (!gcc || !parf || !phy || !dm_core || !conf ||
++	if (!gcc || !parf || !phy || !dm_core || !conf || !bars_va ||
+ 	    !g_perst || !g_clkreq || !g_wake || !g_wlan_en || !g_host_wake) {
+ 		g_pcie0.err = ENOMEM;
+ 		goto out;
+@@ -380,40 +551,108 @@
+ 		goto out;
+ 	}
+ 
+-	/* Step 7: Link is UP — configure RC bridge buses + iATU CFG0 to 01:00.0 and read EP ID! */
++	/* Step 7: RC buses + memory window + iATU CFG0 (Region 0) & MEM (Region 1). */
+ 	strlcpy(g_pcie0.step, "cfg0", sizeof(g_pcie0.step));
+ 	pcie_wr(dm_core, PCIE_RC_BUS_NUM, 0x00ff0100u);
++	pcie_wr(dm_core, PCIE_RC_MEM_BASE_LIMIT, 0x60f06030u); /* 0x60300000..0x60ffffff */
++	pcie_wr(dm_core, PCIE_RC_PREF_BASE_LIMIT, 0x0000fff0u);
+ 	pcie_rmw(dm_core, PCIE_CFG_CMD_STS, 0u, 0x0007u);
+ 
++	pcie_iatu_set_outbound(dm_core, 0u, IATU_TYPE_CFG0,
++	    PCIE0_CONF_PA, PCIE0_CONF_PA + 0x0fffu, 0x01000000u);
++	pcie_iatu_set_outbound(dm_core, 1u, IATU_TYPE_MEM,
++	    PCIE0_BARS_PA, PCIE0_BARS_END - 1u, PCIE0_BARS_PA);
++
++	/* Verify iATU Region 0 & Region 1 stayed distinct before CFG0/MEM accesses. */
+ 	pcie_wr(dm_core, DWC_IATU_VIEWPORT, 0u);
+-	pcie_wr(dm_core, DWC_IATU_CR1, IATU_TYPE_CFG0);
+-	pcie_wr(dm_core, DWC_IATU_CR2, 0u);
+-	pcie_wr(dm_core, DWC_IATU_LBAR, PCIE0_CONF_PA);
+-	pcie_wr(dm_core, DWC_IATU_UBAR, 0u);
+-	pcie_wr(dm_core, DWC_IATU_LAR, PCIE0_CONF_PA + 0x0fffu);
+-	pcie_wr(dm_core, DWC_IATU_LTAR, 0x01000000u); /* bus 1 dev 0 fn 0 */
+-	pcie_wr(dm_core, DWC_IATU_UTAR, 0u);
+-	pcie_wr(dm_core, DWC_IATU_CR2, IATU_REGION_EN);
++	uint32_t r0_cr1 = pcie_rd(dm_core, DWC_IATU_CR1);
++	uint32_t r0_cr2 = pcie_rd(dm_core, DWC_IATU_CR2);
++	pcie_wr(dm_core, DWC_IATU_VIEWPORT, 1u);
++	uint32_t r1_cr1 = pcie_rd(dm_core, DWC_IATU_CR1);
++	uint32_t r1_cr2 = pcie_rd(dm_core, DWC_IATU_CR2);
+ 
+ 	delay(1000);
+ 	g_pcie0.ep_vid_did = pcie_rd(conf, PCIE_CFG_VID_DID);
+ 	g_pcie0.ep_class = pcie_rd(conf, PCIE_CFG_REV_CLASS);
++	if (g_pcie0.ep_vid_did == 0xffffffffu || g_pcie0.ep_vid_did == 0u) {
++		g_pcie0.err = ENODEV;
++		printf("SWEET PCIE0: no EP response (ep=0x%08x r0=0x%x/0x%x r1=0x%x/0x%x)\n",
++		    g_pcie0.ep_vid_did, r0_cr1, r0_cr2, r1_cr1, r1_cr2);
++		goto out;
++	}
++
++	/* Step 8: Size & assign BAR0 and BAR2 inside 0x60300000..0x60ffffff, enable EP MSE|BME. */
++	strlcpy(g_pcie0.step, "bars", sizeof(g_pcie0.step));
++	bool bar0_64 = false, bar2_64 = false;
++	uint32_t bar0_sz = pcie_bar_size(conf, PCIE_CFG_BAR0, &bar0_64);
++	uint32_t bar2_sz = pcie_bar_size(conf, PCIE_CFG_BAR2, &bar2_64);
++	g_pcie0.bar0_size = bar0_sz;
++	g_pcie0.bar2_size = bar2_sz;
++	if (bar0_sz == 0u) {
++		g_pcie0.err = ENXIO;
++		printf("SWEET PCIE0: invalid BAR0 size (bar0_sz=0 bar2_sz=0x%x)\n", bar2_sz);
++		goto out;
++	}
++
++	uint32_t cur = PCIE0_BARS_PA;
++	uint32_t bar0_pa = pcie_align_up(cur, bar0_sz);
++	if (bar0_pa < PCIE0_BARS_PA || bar0_sz > PCIE0_BARS_END - bar0_pa) {
++		g_pcie0.err = ENOSPC;
++		printf("SWEET PCIE0: BAR0 0x%x does not fit in BARS window\n", bar0_sz);
++		goto out;
++	}
++	cur = bar0_pa + bar0_sz;
++
++	uint32_t bar2_pa = 0u;
++	if (bar2_sz > 0u) {
++		bar2_pa = pcie_align_up(cur, bar2_sz);
++		if (bar2_pa < cur || bar2_sz > PCIE0_BARS_END - bar2_pa) {
++			g_pcie0.err = ENOSPC;
++			printf("SWEET PCIE0: BAR2 0x%x at 0x%08x does not fit in BARS window\n",
++			    bar2_sz, bar2_pa);
++			goto out;
++		}
++	}
++
++	pcie_wr(conf, PCIE_CFG_BAR0, bar0_pa);
++	if (bar0_64) {
++		pcie_wr(conf, PCIE_CFG_BAR0_HI, 0u);
++	}
++	if (bar2_sz > 0u) {
++		pcie_wr(conf, PCIE_CFG_BAR2, bar2_pa);
++		if (bar2_64) {
++			pcie_wr(conf, PCIE_CFG_BAR2_HI, 0u);
++		}
++	}
++	pcie_rmw(conf, PCIE_CFG_CMD_STS, 0u, 0x0006u); /* MSE | BME */
++	delay(200);
++
+ 	g_pcie0.ep_bar0 = pcie_rd(conf, PCIE_CFG_BAR0);
+ 	g_pcie0.ep_bar2 = pcie_rd(conf, PCIE_CFG_BAR2);
+-	strlcpy(g_pcie0.step, "done", sizeof(g_pcie0.step));
++	uint32_t ep_cmd = pcie_rd(conf, PCIE_CFG_CMD_STS);
+ 
+-	printf("SWEET PCIE0: LINK UP! elbi=0x%08x ltssm=0x%02x rc=0x%08x lnk=0x%08x EP=0x%08x cls=0x%08x bar0=0x%08x bar2=0x%08x\n",
++	printf("SWEET PCIE0: LINK UP! elbi=0x%08x ltssm=0x%02x rc=0x%08x EP=0x%08x cls=0x%08x cmd=0x%08x iatu0=%x/%x iatu1=%x/%x bar0=0x%08x(sz=0x%x) bar2=0x%08x(sz=0x%x)\n",
+ 	    g_pcie0.elbi_stts, g_pcie0.ltssm, g_pcie0.rc_vid_did,
+-	    pcie_rd(dm_core, PCIE_RC_LINK_CTL_STS),
+-	    g_pcie0.ep_vid_did, g_pcie0.ep_class, g_pcie0.ep_bar0, g_pcie0.ep_bar2);
++	    g_pcie0.ep_vid_did, g_pcie0.ep_class, ep_cmd,
++	    r0_cr1, r0_cr2, r1_cr1, r1_cr2,
++	    g_pcie0.ep_bar0, bar0_sz, g_pcie0.ep_bar2, bar2_sz);
++
++	/* Step 9: Read BCM4361 ChipCommon + OTP status + AI EROM over assigned BAR0/BAR2. */
++	strlcpy(g_pcie0.step, "chipcommon", sizeof(g_pcie0.step));
++	vm_offset_t bar0_va = bars_va + (bar0_pa - PCIE0_BARS_PA);
++	(void)bar2_pa;
++	sweet_pcie0_dump_bcm_info(conf, bar0_va);
++	strlcpy(g_pcie0.step, "done", sizeof(g_pcie0.step));
+ 
+ out:
+ 	g_pcie0.probed = 1;
+ 	snprintf(g_pcie0.summary, sizeof(g_pcie0.summary),
+-	    "step=%s err=%d gdsc=0x%x phy=0x%x elbi=0x%x ltssm=0x%x rc=0x%08x ep=0x%08x cls=0x%08x bar0=0x%08x bar2=0x%08x",
+-	    g_pcie0.step, g_pcie0.err, g_pcie0.gdsc, g_pcie0.phy_st,
+-	    g_pcie0.elbi_stts, g_pcie0.ltssm, g_pcie0.rc_vid_did,
+-	    g_pcie0.ep_vid_did, g_pcie0.ep_class, g_pcie0.ep_bar0, g_pcie0.ep_bar2);
++	    "step=%s err=%d rc=0x%08x ep=0x%08x cls=0x%08x bar0=0x%08x/0x%x bar2=0x%08x/0x%x cc=0x%08x caps=0x%08x otp=0x%08x",
++	    g_pcie0.step, g_pcie0.err, g_pcie0.rc_vid_did,
++	    g_pcie0.ep_vid_did, g_pcie0.ep_class,
++	    g_pcie0.ep_bar0, g_pcie0.bar0_size,
++	    g_pcie0.ep_bar2, g_pcie0.bar2_size,
++	    g_pcie0.cc_id, g_pcie0.cc_caps, g_pcie0.otp_st);
+ 	OSMemoryBarrier();
+ 	g_pcie0_busy = 0;
+ 	return g_pcie0.err;
