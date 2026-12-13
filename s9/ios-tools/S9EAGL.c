@@ -295,8 +295,14 @@ struct eagl {
 		GLsizei width, height;
 		GLuint texture;
 		uint64_t seq;
-	} mirror_cache[6];
+	} mirror_cache[12];
 	uint64_t mirror_seq;
+	struct {
+		uint32_t surface_id;
+		GLuint texture;
+		uint64_t seq;
+	} shared_cache[16];
+	uint64_t shared_seq;
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
@@ -672,6 +678,48 @@ mirror_cache_put(struct eagl *e, uint32_t sid, GLsizei w, GLsizei h, GLuint tex)
 	e->mirror_cache[slot].seq = ++e->mirror_seq;
 }
 
+static void
+shared_cache_pin(struct eagl *e, uint32_t sid, GLuint restore_tex)
+{
+	unsigned slot = 0;
+	uint64_t best_seq = ~0ull;
+	GLuint tex = 0;
+
+	if (sid == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(e->shared_cache) / sizeof(e->shared_cache[0]); i++) {
+		if (e->shared_cache[i].texture != 0 && e->shared_cache[i].surface_id == sid) {
+			e->shared_cache[i].seq = ++e->shared_seq;
+			return;
+		}
+		if (e->shared_cache[i].texture == 0 && best_seq != 0) {
+			slot = i;
+			best_seq = 0;
+		} else if (e->shared_cache[i].texture != 0 && e->shared_cache[i].seq < best_seq) {
+			best_seq = e->shared_cache[i].seq;
+			slot = i;
+		}
+	}
+	glGenTextures(1, &tex);
+	if (tex == 0) {
+		return;
+	}
+	glBindTexture(GL_TEXTURE_2D, tex);
+	if (!hakios_gl_surface_texture(e->gl, sid)) {
+		glBindTexture(GL_TEXTURE_2D, restore_tex);
+		glDeleteTextures(1, &tex);
+		return;
+	}
+	glBindTexture(GL_TEXTURE_2D, restore_tex);
+	if (e->shared_cache[slot].texture != 0) {
+		glDeleteTextures(1, &e->shared_cache[slot].texture);
+	}
+	e->shared_cache[slot].surface_id = sid;
+	e->shared_cache[slot].texture = tex;
+	e->shared_cache[slot].seq = ++e->shared_seq;
+}
+
 static struct image *
 image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 {
@@ -861,6 +909,7 @@ surface_shared(struct eagl *e, struct image *image)
 		e->refused++;
 		return false;
 	}
+	shared_cache_pin(e, IOSurfaceGetID(surface), image->texture);
 	image->shared = true;
 	image->priv_valid = false;
 	e->shared++;
@@ -4553,6 +4602,11 @@ my_dealloc(id self, SEL selector)
 			for (unsigned i = 0; i < sizeof(e->mirror_cache) / sizeof(e->mirror_cache[0]); i++) {
 				if (e->mirror_cache[i].texture != 0) {
 					glDeleteTextures(1, &e->mirror_cache[i].texture);
+				}
+			}
+			for (unsigned i = 0; i < sizeof(e->shared_cache) / sizeof(e->shared_cache[0]); i++) {
+				if (e->shared_cache[i].texture != 0) {
+					glDeleteTextures(1, &e->shared_cache[i].texture);
 				}
 			}
 		}
