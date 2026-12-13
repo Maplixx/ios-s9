@@ -104,18 +104,21 @@
     if (tv->tv_nsec >= NSEC_PER_SEC) { /* handle nsec overflow */
 --- a/src/freedreno/ir3/ir3_disk_cache.c
 +++ b/src/freedreno/ir3/ir3_disk_cache.c
-@@ -33,6 +33,10 @@
+@@ -33,6 +33,13 @@
     if (ir3_shader_debug & IR3_DBG_NOCACHE)
        return;
  
 +#ifdef __APPLE__
-+   /* no build id in a Mach-O library to tell one build's shaders from another's: no cache */
++   const char *renderer = fd_dev_name(compiler->dev_id);
++   const char *timestamp = "s9-mesa-25.0.7-1";
++   uint64_t driver_flags = ir3_shader_debug_hash_key();
++   compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
 +   return;
 +#else
     const char *renderer = fd_dev_name(compiler->dev_id);
     const struct build_id_note *note =
        build_id_find_nhdr_for_addr(ir3_disk_cache_init);
-@@ -46,6 +50,7 @@
+@@ -46,6 +53,7 @@
  
     uint64_t driver_flags = ir3_shader_debug_hash_key();
     compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);

@@ -1,0 +1,287 @@
+--- a/bsd/dev/sweet_adreno.c	2026-12-12 20:10:30.698175741 -0300
++++ b/bsd/dev/sweet_adreno.c	2026-12-12 21:21:26.027187271 -0300
+@@ -147,7 +147,7 @@
+ static uint64_t gpu_ticks;
+ static uint32_t gpu_timed_by[7];
+ static uint64_t gpu_recoveries;
+-static int gpu_exact = 1;
++static int gpu_exact = 0;
+ uint32_t sweet_gpu_log = 0;
+ 
+ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_exact, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_exact, 0,
+--- a/iokit/Kernel/arm/SweetGPU.cpp	2026-12-12 21:17:08.594356750 -0300
++++ b/iokit/Kernel/arm/SweetGPU.cpp	2026-12-12 21:21:26.027405531 -0300
+@@ -147,11 +147,11 @@
+ #define GPU_PATIENCE_MS     5000
+ #define GPU_ASK_AGAIN_US    200
+ #define GPU_PUSH_AGAIN_MS   4
+-#define GPU_KEPT            64
++#define GPU_KEPT            128
+ #define GPU_KEEP_FROM       (64u << 10)
+-#define GPU_KEPT_BYTES      (64u << 20)
++#define GPU_KEPT_BYTES      (128u << 20)
+ #define GPU_KEPT_SECONDS    10
+-#define GPU_LEFT            256
++#define GPU_LEFT            512
+ 
+ static IOLock *gGPULock;
+ static bool gGPUCached;
+@@ -274,6 +274,7 @@
+ 	uint32_t refs;
+ 	uint64_t address;
+ 	uint64_t size;
++	uint64_t allocSize;
+ 	uint32_t flags;
+ 	uint32_t seed;
+ 	uint64_t pushed;
+@@ -287,6 +288,7 @@
+ 	bool client;
+ 	uint64_t address;
+ 	uint64_t size;
++	uint64_t allocSize;
+ 	uint32_t fence;
+ 	uint32_t flags;
+ };
+@@ -295,7 +297,7 @@
+ 	IOMemoryDescriptor *memory;
+ 	uint8_t *kernel;
+ 	uint64_t address;
+-	uint64_t size;
++	uint64_t allocSize;
+ 	uint32_t flags;
+ 	uint64_t since;
+ };
+@@ -409,8 +411,9 @@
+ 	slot->surface = NULL;
+ 	slot->client = false;
+ 	slot->refs = 0;
++	uint64_t allocSize = b->allocSize != 0 ? b->allocSize : b->size;
+ 	fBufferCount--;
+-	fBufferBytes -= b->size;
++	fBufferBytes -= allocSize;
+ 
+ 	bool busy = sweet_adreno_ready() && b->fence != 0 && !sweet_adreno_done(b->fence);
+ 	if (busy && fLeftCount == GPU_LEFT) {
+@@ -423,6 +426,7 @@
+ 		left->client = b->client;
+ 		left->address = b->address;
+ 		left->size = b->size;
++		left->allocSize = allocSize;
+ 		left->fence = b->fence;
+ 		left->flags = b->flags;
+ 		return;
+@@ -435,12 +439,12 @@
+ 			b->surface->retain();
+ 		}
+ 	} else if (b->surface == NULL && !b->client && sweet_adreno_ready() &&
+-	    keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
++	    keep(b->memory, b->kernel, b->address, allocSize, b->flags)) {
+ 		b->memory = NULL;
+ 	} else if (sweet_adreno_ready()) {
+-		gpuRecordFreed(b->address, b->size, b->surface, b->fence);
+-		sweet_adreno_unmap(b->address, b->size);
+-		sweet_adreno_address_free(b->address, b->size);
++		gpuRecordFreed(b->address, allocSize, b->surface, b->fence);
++		sweet_adreno_unmap(b->address, allocSize);
++		sweet_adreno_address_free(b->address, allocSize);
+ 	}
+ 	if (!busy && b->client && b->memory != NULL) {
+ 		b->memory->complete();
+@@ -462,13 +466,14 @@
+ 			i++;
+ 			continue;
+ 		}
++		uint64_t allocSize = left->allocSize != 0 ? left->allocSize : left->size;
+ 		if (left->surface == NULL && !left->client && sweet_adreno_ready() &&
+-		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
++		    keep(left->memory, NULL, left->address, allocSize, left->flags)) {
+ 			left->memory = NULL;
+ 		} else if (sweet_adreno_ready()) {
+-			gpuRecordFreed(left->address, left->size, left->surface, left->fence);
+-			sweet_adreno_unmap(left->address, left->size);
+-			sweet_adreno_address_free(left->address, left->size);
++			gpuRecordFreed(left->address, allocSize, left->surface, left->fence);
++			sweet_adreno_unmap(left->address, allocSize);
++			sweet_adreno_address_free(left->address, allocSize);
+ 		}
+ 		if (left->client && left->memory != NULL) {
+ 			left->memory->complete();
+@@ -519,8 +524,9 @@
+ 				if (left->fence != 0 && !sweet_adreno_done(left->fence)) {
+ 					gpuWait(left->fence, 500);
+ 				}
+-				sweet_adreno_unmap(left->address, left->size);
+-				sweet_adreno_address_free(left->address, left->size);
++				uint64_t allocSize = left->allocSize != 0 ? left->allocSize : left->size;
++				sweet_adreno_unmap(left->address, allocSize);
++				sweet_adreno_address_free(left->address, allocSize);
+ 			}
+ 			if (left->client && left->memory != NULL) {
+ 				left->memory->complete();
+@@ -583,6 +589,7 @@
+ 		return NULL;
+ 	}
+ 	b->size = size;
++	b->allocSize = size;
+ 	b->flags = flags;
+ 	b->refs = 1;
+ 	b->seed = 0;
+@@ -603,21 +610,21 @@
+ 		return;
+ 	}
+ 	if (sweet_adreno_ready()) {
+-		sweet_adreno_unmap(k->address, k->size);
+-		sweet_adreno_address_free(k->address, k->size);
++		sweet_adreno_unmap(k->address, k->allocSize);
++		sweet_adreno_address_free(k->address, k->allocSize);
+ 	}
+ 	k->memory->release();
+ 	k->memory = NULL;
+-	fKeptBytes -= k->size;
++	fKeptBytes -= k->allocSize;
+ }
+ 
+ bool
+ SweetGPUUserClient::keep(IOMemoryDescriptor *memory, uint8_t *kernel, uint64_t address,
+-    uint64_t size, uint32_t flags)
++    uint64_t allocSize, uint32_t flags)
+ {
+ 	struct gpu_kept *place = NULL;
+ 
+-	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
++	if (gGPUKeep == 0 || allocSize < GPU_KEEP_FROM || allocSize > GPU_KEPT_BYTES / 4 || memory == NULL ||
+ 	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
+ 		return false;
+ 	}
+@@ -631,18 +638,21 @@
+ 				oldest = &fKept[i];
+ 			}
+ 		}
+-		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
++		if (place != NULL && fKeptBytes + allocSize <= GPU_KEPT_BYTES) {
+ 			break;
+ 		}
++		if (oldest == NULL) {
++			return false;
++		}
+ 		dropKept(oldest);
+ 	}
+ 	place->memory = memory;
+ 	place->kernel = kernel != NULL ? kernel : (uint8_t *)OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
+ 	place->address = address;
+-	place->size = size;
++	place->allocSize = allocSize;
+ 	place->flags = flags;
+ 	place->since = mach_absolute_time();
+-	fKeptBytes += size;
++	fKeptBytes += allocSize;
+ 	return true;
+ }
+ 
+@@ -650,13 +660,19 @@
+ SweetGPUUserClient::gemNew(struct msm_gem_new *request)
+ {
+ 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
++	uint64_t allocSize = size;
+ 	struct gpu_buffer *b;
+ 	IOBufferMemoryDescriptor *memory;
+ 
+ 	if (size == 0 || size > GPU_BUFFER_MAX) {
+ 		return kIOReturnBadArgument;
+ 	}
++	/* Bucket allocations >= 1 MiB to 512 KiB steps so incremental zoom resizes hit the pool. */
++	if (gGPUKeep != 0 && allocSize >= (1u << 20) && allocSize <= (GPU_KEPT_BYTES / 4) - (512u << 10)) {
++		allocSize = (allocSize + (512u << 10) - 1ULL) & ~((512ULL << 10) - 1ULL);
++	}
+ 	IOLockLock(gGPULock);
++	reap();
+ 	struct gpu_kept *found = NULL;
+ 	uint64_t old;
+ 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
+@@ -665,8 +681,10 @@
+ 		if (k->memory != NULL && began - k->since > old) {
+ 			dropKept(k);
+ 		}
+-		if (k->memory != NULL && k->size == size && k->flags == request->flags &&
+-		    (found == NULL || k->since > found->since)) {
++		if (k->memory != NULL && k->flags == request->flags &&
++		    k->allocSize >= size && k->allocSize <= size * 2ULL &&
++		    (found == NULL || k->allocSize < found->allocSize ||
++		    (k->allocSize == found->allocSize && k->since > found->since))) {
+ 			found = k;
+ 		}
+ 	}
+@@ -678,15 +696,16 @@
+ 			b->memory = found->memory;
+ 			b->kernel = found->kernel;
+ 			b->address = found->address;
+-			b->size = found->size;
++			b->size = size;
++			b->allocSize = found->allocSize;
+ 			b->flags = found->flags;
+ 			b->refs = 1;
+ 			fNextBuffer = h + 1;
+ 			fBufferCount++;
+-			fBufferBytes += size;
++			fBufferBytes += found->allocSize;
+ 			request->handle = h + 1;
+ 			found->memory = NULL;
+-			fKeptBytes -= size;
++			fKeptBytes -= found->allocSize;
+ 			IOLockUnlock(gGPULock);
+ 			return kIOReturnSuccess;
+ 		}
+@@ -695,18 +714,21 @@
+ 
+ 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared | (gGPUCached ? 0 : kIOMapWriteCombineCache),
+-	    (vm_size_t)size, PAGE_SIZE);
++	    (vm_size_t)allocSize, PAGE_SIZE);
+ 	if (memory == NULL) {
+ 		return kIOReturnNoMemory;
+ 	}
+ 	void *kptr = memory->getBytesNoCopy();
+ 	if (gGPUCached) {
+-		sweet_adreno_to_memory(kptr, size);
++		sweet_adreno_to_memory(kptr, allocSize);
+ 	}
+ 
+ 	IOLockLock(gGPULock);
+ 	reap();
+-	b = newBuffer(memory, 0, size, request->flags, &request->handle);
++	b = newBuffer(memory, 0, allocSize, request->flags, &request->handle);
++	if (b != NULL) {
++		b->size = size;
++	}
+ 	if (b != NULL) {
+ 		b->memory = memory;
+ 		b->kernel = (uint8_t *)kptr;
+@@ -1020,9 +1042,25 @@
+ 		break;
+ 	case kMsmGemCpuPrep:
+ 		IOLockLock(gGPULock);
+-		patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
+-		if (!gpuWait(sweet_adreno_last(), patience)) {
+-			ret = kIOReturnBusy;
++		{
++			struct gpu_buffer *b = buffer(r.cpuPrep.handle);
++			if (b == NULL) {
++				ret = kIOReturnBadArgument;
++			} else {
++				uint32_t fence = b->fence;
++				if (b->surface != NULL) {
++					uint32_t sf = __atomic_load_n(&b->surface->gpuFence, __ATOMIC_ACQUIRE);
++					if (sf != 0 && (fence == 0 || (int32_t)(sf - fence) > 0)) {
++						fence = sf;
++					}
++				}
++				if (fence != 0 && !sweet_adreno_done(fence)) {
++					patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
++					if (!gpuWait(fence, patience)) {
++						ret = kIOReturnBusy;
++					}
++				}
++			}
+ 		}
+ 		IOLockUnlock(gGPULock);
+ 		break;

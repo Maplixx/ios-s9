@@ -83,6 +83,7 @@ extern kern_return_t IOObjectRelease(io_object_t object);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -153,7 +154,7 @@ static int eagl_tracing;                /* this frame's calls are written down (
 static int frame_lines;                 /* boot-arg glframes=1: a line for every frame (see frame_end()) */
 static int latency_lines;               /* boot-arg touch_lat=1: when every frame began and ended (see frame_end()) */
 static uint64_t slow_calls_us;          /* boot-arg glslow=US: a line for every call that takes longer (eagl_leave()) */
-static uint64_t call_began_us;          /* (when the call in progress began) */
+static __thread uint64_t call_began_us;          /* (when the call in progress began) */
 static uint64_t now_us(void);
 static void eagl_trace(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void eagl_trace_floats(const float *values, int count);
@@ -375,7 +376,7 @@ static struct group_texture *group_of(struct eagl *e, GLuint texture);
 static __thread struct eagl *current;
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
-static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
+static int check_errors = 0;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
 /*
  * A frame is not drawn into its surface's memory but into a texture of the library's own, and the
@@ -4583,6 +4584,10 @@ install(void)
 			fclose(ff);
 		}
 	}
+	if (mkdir("/var/mobile/Library/S9EAGL/shader_cache", 0755) == 0 ||
+	    access("/var/mobile/Library/S9EAGL/shader_cache", W_OK) == 0) {
+		setenv("MESA_SHADER_CACHE_DIR", "/var/mobile/Library/S9EAGL/shader_cache", 0);
+	}
 	if (arguments[0] != '\0') {
 		if ((argument = strstr(arguments, "gltrace=")) != NULL) {
 			trace_last = trace_first = (unsigned)strtoul(argument + 8, (char **)&argument, 10);
@@ -4671,6 +4676,9 @@ install(void)
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		pool_display_surfaces = strstr(arguments, "glpool=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
+		if (strstr(arguments, "glerrors=1") != NULL) {
+			check_errors = 1;
+		}
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;
 		}
