@@ -1,0 +1,597 @@
+diff --git a/bsd/dev/sweet_pcie.c b/bsd/dev/sweet_pcie.c
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -12,8 +12,16 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
+ #include <sys/sysctl.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
+ #include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <vm/vm_kern.h>
+ #include <libkern/libkern.h>
+ #include <libkern/OSAtomic.h>
+ #include <machine/machine_routines.h>
+@@ -126,7 +134,18 @@
+ #define BRCM_CA7_CORE_BASE              0x18002000u
+ #define BRCM_PCIE2_CORE_BASE            0x18003000u
+ #define BRCM_CA7_WRAP_BASE              0x18109000u
++#define BRCM_PCIE2_WRAP_BASE            0x1810a000u
+ #define BRCM_CA7_RAM_BASE               0x00170000u
++#define BRCM_BAR0_WRAP_OFF              0x1000u
++#define BRCM_BAR0_PCIE2_OFF             0x2000u
++#define BRCM_CCS_OFF                    0x01e8u
++#define BRCM_CCS_FORCEALP               (1u << 8)
++#define BRCM_CCS_FORCEHT                (1u << 9)
++#define BRCM_CCS_ALPAVAIL               (1u << 16)
++#define BRCM_CCS_HTAVAIL                (1u << 17)
++#define BRCM_FW_MAX_BYTES               (1024u * 1024u)
++#define BRCM_NVRAM_MAX_BYTES            (64u * 1024u)
++#define BRCM_SHARED_MAGIC_HI_OFF        0x00u
+ #define AI_IOCTRL_OFF                   0x0408u
+ #define AI_IOSTATUS_OFF                 0x0500u
+ #define AI_RESETCTRL_OFF                0x0800u
+@@ -372,33 +391,163 @@
+ 	return 0;
+ }
+ 
++static void
++pcie_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	int chan = 0;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static uint32_t
+ bcm_ai_core_reset(vm_offset_t conf, vm_offset_t bar0_va, uint32_t wrap_base,
+     uint32_t bits, uint32_t resetbits)
+ {
+-	pcie_wr(conf, BRCM_PCI_BAR0_WIN, wrap_base);
+-	(void)pcie_wait_mask(bar0_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
+-	pcie_wr(bar0_va, AI_RESETCTRL_OFF, AIRC_RESET);
++	vm_offset_t wrap_va = bar0_va + BRCM_BAR0_WRAP_OFF;
++	pcie_wr(conf, BRCM_PCI_BAR0_WIN2, wrap_base);
++	(void)pcie_rd(conf, BRCM_PCI_BAR0_WIN2);
++	(void)pcie_wait_mask(wrap_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
++	pcie_wr(wrap_va, AI_RESETCTRL_OFF, AIRC_RESET);
+ 	delay(10);
+-	(void)pcie_wait_mask(bar0_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
+-	pcie_wr(bar0_va, AI_IOCTRL_OFF, bits | resetbits | SICF_FGC | SICF_CLOCK_EN);
+-	(void)pcie_rd(bar0_va, AI_IOCTRL_OFF);
++	(void)pcie_wait_mask(wrap_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
++	pcie_wr(wrap_va, AI_IOCTRL_OFF, bits | resetbits | SICF_FGC | SICF_CLOCK_EN);
++	(void)pcie_rd(wrap_va, AI_IOCTRL_OFF);
+ 	delay(10);
+ 	for (unsigned i = 0; i < 10; i++) {
+-		if (pcie_rd(bar0_va, AI_RESETCTRL_OFF) == 0u) break;
+-		(void)pcie_wait_mask(bar0_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
+-		pcie_wr(bar0_va, AI_RESETCTRL_OFF, 0u);
+-		(void)pcie_wait_mask(bar0_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
++		if (pcie_rd(wrap_va, AI_RESETCTRL_OFF) == 0u) break;
++		(void)pcie_wait_mask(wrap_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
++		pcie_wr(wrap_va, AI_RESETCTRL_OFF, 0u);
++		(void)pcie_wait_mask(wrap_va, AI_RESETSTATUS_OFF, 0xffffffffu, 0u, 300);
+ 	}
+-	pcie_wr(bar0_va, AI_IOCTRL_OFF, bits | SICF_CLOCK_EN);
+-	uint32_t ioctl = pcie_rd(bar0_va, AI_IOCTRL_OFF);
++	pcie_wr(wrap_va, AI_IOCTRL_OFF, bits | SICF_CLOCK_EN);
++	uint32_t ioctl = pcie_rd(wrap_va, AI_IOCTRL_OFF);
+ 	delay(10);
+ 	return ioctl;
+ }
+ 
+-/* Cached probe state exposed via kern.sweet_wifi_status */
++static uint32_t
++bcm_clkctl_set(vm_offset_t bar0_va, uint32_t mask, uint32_t val)
++{
++	vm_offset_t p2 = bar0_va + BRCM_BAR0_PCIE2_OFF;
++	uint32_t cur = pcie_rd(p2, BRCM_CCS_OFF);
++	uint32_t nxt = (cur & ~mask) | (val & mask);
++	pcie_wr(p2, BRCM_CCS_OFF, nxt);
++	(void)pcie_rd(p2, BRCM_CCS_OFF);
++	uint32_t need = ((val & BRCM_CCS_FORCEALP) ? BRCM_CCS_ALPAVAIL : 0u) |
++	    ((val & BRCM_CCS_FORCEHT) ? BRCM_CCS_HTAVAIL : 0u);
++	if (need) {
++		(void)pcie_wait_mask(p2, BRCM_CCS_OFF, need, need, 10000);
++	}
++	return pcie_rd(p2, BRCM_CCS_OFF);
++}
++
++static int
++bcm_bar2_rw(vm_offset_t conf, vm_offset_t bar2_va, uint32_t bar2_sz,
++    uint32_t *win_cache, uint32_t axi_addr, void *buf, uint32_t len, bool write)
++{
++	if (!bar2_va || bar2_sz < 0x1000u || (bar2_sz & (bar2_sz - 1u)) != 0u) {
++		return EINVAL;
++	}
++	uint8_t *p = (uint8_t *)buf;
++	uint32_t cur = axi_addr;
++	uint32_t rem = len;
++	while (rem > 0u) {
++		uint32_t win = cur & ~(bar2_sz - 1u);
++		uint32_t off = cur - win;
++		uint32_t chunk = bar2_sz - off;
++		if (chunk > rem) chunk = rem;
++		if (*win_cache != win) {
++			pcie_wr(conf, BRCM_PCI_BAR1_WIN, win);
++			*win_cache = pcie_rd(conf, BRCM_PCI_BAR1_WIN);
++			if (*win_cache != win) {
++				return EIO;
++			}
++		}
++		while (chunk > 0u) {
++			uint32_t aoff = off & ~3u;
++			uint32_t lane = off & 3u;
++			uint32_t take = 4u - lane;
++			if (take > chunk) take = chunk;
++			uint32_t w = 0u;
++			if (write) {
++				if (lane == 0u && take == 4u) {
++					w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++					    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++				} else {
++					w = pcie_rd(bar2_va, aoff);
++					for (uint32_t i = 0; i < take; i++) {
++						uint32_t sh = (lane + i) * 8u;
++						w = (w & ~(0xffu << sh)) | ((uint32_t)p[i] << sh);
++					}
++				}
++				pcie_wr(bar2_va, aoff, w);
++			} else {
++				w = pcie_rd(bar2_va, aoff);
++				for (uint32_t i = 0; i < take; i++) {
++					p[i] = (uint8_t)((w >> ((lane + i) * 8u)) & 0xffu);
++				}
++			}
++			p += take;
++			off += take;
++			cur += take;
++			rem -= take;
++			chunk -= take;
++		}
++	}
++	return 0;
++}
++
++static int
++bcm_nvram_pack(const char *txt, uint32_t txt_len, uint8_t *out, uint32_t out_cap, uint32_t *out_len)
++{
++	uint32_t i = 0, o = 0;
++	while (i < txt_len) {
++		while (i < txt_len && (txt[i] == '\r' || txt[i] == '\n' || txt[i] == ' ' || txt[i] == '\t')) {
++			i++;
++		}
++		if (i >= txt_len) break;
++		uint32_t ls = i;
++		while (i < txt_len && txt[i] != '\r' && txt[i] != '\n') {
++			i++;
++		}
++		uint32_t le = i;
++		while (le > ls && (txt[le - 1] == ' ' || txt[le - 1] == '\t')) {
++			le--;
++		}
++		if (txt[ls] == '#' || le <= ls) {
++			continue;
++		}
++		bool has_eq = false;
++		for (uint32_t k = ls; k < le; k++) {
++			if (txt[k] == '=') { has_eq = true; break; }
++		}
++		if (!has_eq) continue;
++		uint32_t kv_len = le - ls;
++		if (o + kv_len + 5u > out_cap) {
++			return ENOSPC;
++		}
++		for (uint32_t k = 0; k < kv_len; k++) {
++			out[o++] = (uint8_t)txt[ls + k];
++		}
++		out[o++] = 0u;
++	}
++	if (o == 0u || o + 5u > out_cap) {
++		return EINVAL;
++	}
++	out[o++] = 0u;
++	while ((o & 3u) != 0u) {
++		out[o++] = 0u;
++	}
++	*out_len = o;
++	return 0;
++}
++
++/* Cached probe & FW boot state exposed via kern.sweet_wifi_status */
+ static struct {
+ 	int      probed;
++	int      fw_booted;
+ 	int      err;
+ 	uint32_t gdsc;
+ 	uint32_t phy_st;
+@@ -418,12 +567,26 @@
+ 	uint32_t tcm_ok;
+ 	int      smmu_cb;
+ 	uint32_t tbu_cbcr;
++	uint32_t shared_addr;
++	uint32_t fwid;
++	uint32_t shared_flags;
++	uint32_t h2d_mb_ptr;
++	uint32_t d2h_mb_ptr;
++	uint32_t rings_info_ptr;
++	vm_offset_t conf_va;
++	vm_offset_t bar0_va;
++	vm_offset_t bar2_va;
++	char     fw_path[128];
++	char     nvram_path[128];
+ 	char     step[24];
+ 	char     summary[360];
+ } g_pcie0 = {
+ 	.probed = 0,
++	.fw_booted = 0,
+ 	.smmu_cb = -1,
+ 	.err = 0,
++	.fw_path = "/private/etc/wifi/bcmdhd_sta.bin_b2",
++	.nvram_path = "/private/etc/wifi/nvram.txt",
+ 	.step = "idle",
+ 	.summary = "idle",
+ };
+@@ -537,23 +700,27 @@
+ 	}
+ 	g_pcie0.tcm_size = tcm_sz;
+ 
+-	pcie_wr(conf, BRCM_PCI_BAR0_WIN, BRCM_CA7_WRAP_BASE);
+-	uint32_t w_ioctrl = pcie_rd(bar0_va, AI_IOCTRL_OFF);
+-	uint32_t w_iost = pcie_rd(bar0_va, AI_IOSTATUS_OFF);
+-	uint32_t w_rst = pcie_rd(bar0_va, AI_RESETCTRL_OFF);
+-	uint32_t w_rstst = pcie_rd(bar0_va, AI_RESETSTATUS_OFF);
++	vm_offset_t wrap_va = bar0_va + BRCM_BAR0_WRAP_OFF;
++	uint32_t win70_orig = pcie_rd(conf, BRCM_PCI_BAR0_WIN2);
++	pcie_wr(conf, BRCM_PCI_BAR0_WIN2, BRCM_CA7_WRAP_BASE);
++	uint32_t win70_set = pcie_rd(conf, BRCM_PCI_BAR0_WIN2);
++	uint32_t w_ioctrl = pcie_rd(wrap_va, AI_IOCTRL_OFF);
++	uint32_t w_iost = pcie_rd(wrap_va, AI_IOSTATUS_OFF);
++	uint32_t w_rst = pcie_rd(wrap_va, AI_RESETCTRL_OFF);
++	uint32_t w_rstst = pcie_rd(wrap_va, AI_RESETSTATUS_OFF);
+ 
+ 	pcie_wr(conf, BRCM_PCI_BAR0_WIN, BRCM_PCIE2_CORE_BASE);
+ 	uint32_t p2_ctl = pcie_rd(bar0_va, 0x000u);
+ 	uint32_t p2_h2d = pcie_rd(bar0_va, 0x048u);
+ 	uint32_t p2_d2h = pcie_rd(bar0_va, 0x04cu);
++	uint32_t p2_ccs = pcie_rd(bar0_va + BRCM_BAR0_PCIE2_OFF, BRCM_CCS_OFF);
+ 	pcie_wr(bar0_va, 0x120u, 0x4e0u);
+ 	uint32_t p2_4e0 = pcie_rd(bar0_va, 0x124u);
+ 
+-	printf("SWEET BCM4361 CA7: cap=0x%08x (itcm=%u dtcm=%u) tcm_sz=0x%x wrap=[io=0x%x st=0x%x rst=0x%x rstst=0x%x]\n",
+-	    ca7_cap, ca7_cap & 0xfu, (ca7_cap >> 4) & 0xfu, tcm_sz, w_ioctrl, w_iost, w_rst, w_rstst);
+-	printf("SWEET BCM4361 PCIE2: ctl=0x%08x mb=[h2d=0x%08x d2h=0x%08x] cfg4e0=0x%08x\n",
+-	    p2_ctl, p2_h2d, p2_d2h, p2_4e0);
++	printf("SWEET BCM4361 CA7: cap=0x%08x (itcm=%u dtcm=%u) tcm_sz=0x%x win70=0x%x->0x%x wrap=[io=0x%x st=0x%x rst=0x%x rstst=0x%x]\n",
++	    ca7_cap, ca7_cap & 0xfu, (ca7_cap >> 4) & 0xfu, tcm_sz, win70_orig, win70_set, w_ioctrl, w_iost, w_rst, w_rstst);
++	printf("SWEET BCM4361 PCIE2: ctl=0x%08x ccs=0x%08x mb=[h2d=0x%08x d2h=0x%08x] cfg4e0=0x%08x\n",
++	    p2_ctl, p2_ccs, p2_h2d, p2_d2h, p2_4e0);
+ 
+ 	if (bar2_va && tcm_sz >= 0x1000u) {
+ 		pcie_wr(conf, BRCM_PCI_BAR1_WIN, 0x00000000u);
+@@ -577,18 +744,27 @@
+ 
+ }
+ 
++static void
++sweet_pcie0_update_summary(void)
++{
++	snprintf(g_pcie0.summary, sizeof(g_pcie0.summary),
++	    "step=%s err=%d ep=0x%08x bar0=0x%08x/0x%x bar2=0x%08x/0x%x cc=0x%08x smmu_cb=%d tbu=0x%x tcm=0x%x tcm_ok=%u fw=%d shared=0x%x fwid=0x%x",
++	    g_pcie0.step, g_pcie0.err, g_pcie0.ep_vid_did,
++	    g_pcie0.ep_bar0, g_pcie0.bar0_size,
++	    g_pcie0.ep_bar2, g_pcie0.bar2_size,
++	    g_pcie0.cc_id, g_pcie0.smmu_cb, g_pcie0.tbu_cbcr,
++	    g_pcie0.tcm_size, g_pcie0.tcm_ok,
++	    g_pcie0.fw_booted, g_pcie0.shared_addr, g_pcie0.fwid);
++}
++
+ static int
+-sweet_pcie0_probe_run(void)
++sweet_pcie0_probe_locked(void)
+ {
+ 	static vm_offset_t gcc, parf, phy, dm_core, conf, smmu;
+ 	static vm_offset_t g_perst, g_clkreq, g_wake, g_wlan_en, g_host_wake;
+ 	static vm_offset_t bar0_va, bar2_va;
+ 	static uint32_t mapped_bar0_pa, mapped_bar0_sz, mapped_bar2_pa, mapped_bar2_sz;
+ 
+-	if (!OSCompareAndSwap(0, 1, &g_pcie0_busy)) {
+-		return EBUSY;
+-	}
+-
+ 	strlcpy(g_pcie0.step, "map", sizeof(g_pcie0.step));
+ 	g_pcie0.err = 0;
+ 	g_pcie0.ep_vid_did = 0;
+@@ -842,19 +1018,241 @@
+ 		g_pcie0.err = ENOMEM;
+ 		goto out;
+ 	}
++	g_pcie0.conf_va = conf;
++	g_pcie0.bar0_va = bar0_va;
++	g_pcie0.bar2_va = bar2_va;
+ 	strlcpy(g_pcie0.step, "chipcommon", sizeof(g_pcie0.step));
+ 	sweet_pcie0_dump_bcm_info(conf, bar0_va, bar2_va);
+ 	strlcpy(g_pcie0.step, "done", sizeof(g_pcie0.step));
+ 
+ out:
+ 	g_pcie0.probed = 1;
+-	snprintf(g_pcie0.summary, sizeof(g_pcie0.summary),
+-	    "step=%s err=%d ep=0x%08x bar0=0x%08x/0x%x bar2=0x%08x/0x%x cc=0x%08x smmu_cb=%d tbu=0x%08x tcm=0x%x tcm_ok=%u",
+-	    g_pcie0.step, g_pcie0.err, g_pcie0.ep_vid_did,
+-	    g_pcie0.ep_bar0, g_pcie0.bar0_size,
+-	    g_pcie0.ep_bar2, g_pcie0.bar2_size,
+-	    g_pcie0.cc_id, g_pcie0.smmu_cb, g_pcie0.tbu_cbcr,
+-	    g_pcie0.tcm_size, g_pcie0.tcm_ok);
++	sweet_pcie0_update_summary();
++	return g_pcie0.err;
++}
++
++static int
++sweet_pcie0_probe_run(void)
++{
++	if (!OSCompareAndSwap(0, 1, &g_pcie0_busy)) {
++		return EBUSY;
++	}
++	int err = sweet_pcie0_probe_locked();
++	OSMemoryBarrier();
++	g_pcie0_busy = 0;
++	return err;
++}
++
++static int
++sweet_read_file_kalloc(const char *path, uint32_t max_bytes, void **out_buf, uint32_t *out_sz)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err != 0) {
++		printf("SWEET BCM4361: vnode_open(%s) err=%d\n", path, err);
++		return err;
++	}
++	struct vnode_attr va = { 0 };
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	err = vnode_getattr(vp, &va, ctx);
++	if (err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
++	    va.va_data_size == 0 || va.va_data_size > (uint64_t)max_bytes) {
++		printf("SWEET BCM4361: invalid size on %s (err=%d sz=%llu)\n",
++		    path, err, (unsigned long long)va.va_data_size);
++		vnode_close(vp, FREAD, ctx);
++		return err ? err : EINVAL;
++	}
++	uint32_t fsz = (uint32_t)va.va_data_size;
++	vm_size_t alloc_sz = (vm_size_t)round_page(fsz);
++	vm_offset_t kaddr = 0;
++	if (kmem_alloc(kernel_map, &kaddr, alloc_sz, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		vnode_close(vp, FREAD, ctx);
++		return ENOMEM;
++	}
++	uint32_t off = 0u;
++	while (off < fsz) {
++		int resid = 0;
++		int chunk = (int)((fsz - off > 65536u) ? 65536u : (fsz - off));
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)(kaddr + off), chunk, (off_t)off,
++		    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err != 0) {
++			kmem_free(kernel_map, kaddr, alloc_sz);
++			vnode_close(vp, FREAD, ctx);
++			return err;
++		}
++		uint32_t got = (uint32_t)chunk - (uint32_t)resid;
++		if (got == 0u) break;
++		off += got;
++	}
++	vnode_close(vp, FREAD, ctx);
++	if (off != fsz) {
++		kmem_free(kernel_map, kaddr, alloc_sz);
++		return EIO;
++	}
++	*out_buf = (void *)kaddr;
++	*out_sz = fsz;
++	return 0;
++}
++
++static int
++sweet_pcie0_fw_boot(void)
++{
++	if (!OSCompareAndSwap(0, 1, &g_pcie0_busy)) {
++		return EBUSY;
++	}
++	void *fw_buf = NULL, *nv_txt = NULL;
++	uint32_t fw_sz = 0u, nv_txt_sz = 0u;
++	vm_offset_t nv_bin_addr = 0;
++	uint32_t nv_bin_sz = 0u;
++
++	g_pcie0.fw_booted = 0;
++	g_pcie0.shared_addr = 0u;
++	g_pcie0.fwid = 0u;
++
++	if (!g_pcie0.probed || !g_pcie0.tcm_ok || !g_pcie0.conf_va || !g_pcie0.bar0_va || !g_pcie0.bar2_va) {
++		int perr = sweet_pcie0_probe_locked();
++		if (perr != 0 || !g_pcie0.tcm_ok) {
++			g_pcie0.err = perr ? perr : EIO;
++			goto out;
++		}
++	}
++
++	strlcpy(g_pcie0.step, "load_files", sizeof(g_pcie0.step));
++	g_pcie0.err = sweet_read_file_kalloc(g_pcie0.fw_path, BRCM_FW_MAX_BYTES, &fw_buf, &fw_sz);
++	if (g_pcie0.err != 0) goto out;
++	g_pcie0.err = sweet_read_file_kalloc(g_pcie0.nvram_path, BRCM_NVRAM_MAX_BYTES, &nv_txt, &nv_txt_sz);
++	if (g_pcie0.err != 0) goto out;
++
++	if (kmem_alloc(kernel_map, &nv_bin_addr, BRCM_NVRAM_MAX_BYTES, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		g_pcie0.err = ENOMEM;
++		goto out;
++	}
++	g_pcie0.err = bcm_nvram_pack((const char *)nv_txt, nv_txt_sz, (uint8_t *)nv_bin_addr, BRCM_NVRAM_MAX_BYTES, &nv_bin_sz);
++	if (g_pcie0.err != 0) goto out;
++
++	uint32_t ram_top = BRCM_CA7_RAM_BASE + g_pcie0.tcm_size;
++	if (fw_sz < 16u || nv_bin_sz < 8u || fw_sz + nv_bin_sz + 0x100u > g_pcie0.tcm_size) {
++		g_pcie0.err = ENOSPC;
++		goto out;
++	}
++
++	vm_offset_t conf = g_pcie0.conf_va;
++	vm_offset_t bar0_va = g_pcie0.bar0_va;
++	vm_offset_t bar2_va = g_pcie0.bar2_va;
++	uint32_t bar2_sz = g_pcie0.bar2_size;
++	uint32_t win_cache = 0xffffffffu;
++
++	strlcpy(g_pcie0.step, "halt_ca7", sizeof(g_pcie0.step));
++	uint32_t ccs_pre = bcm_clkctl_set(bar0_va, BRCM_CCS_FORCEALP | BRCM_CCS_FORCEHT,
++	    BRCM_CCS_FORCEALP | BRCM_CCS_FORCEHT);
++	uint32_t ca7_halt_io = bcm_ai_core_reset(conf, bar0_va, BRCM_CA7_WRAP_BASE, 0x3u, 0x3u);
++
++	strlcpy(g_pcie0.step, "upload_fw", sizeof(g_pcie0.step));
++	uint32_t resetinstr = 0u;
++	memcpy(&resetinstr, fw_buf, 4u);
++	uint32_t fw_aligned = (fw_sz + 3u) & ~3u;
++	g_pcie0.err = bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, BRCM_CA7_RAM_BASE, fw_buf, fw_aligned, true);
++	if (g_pcie0.err != 0) goto out;
++
++	uint32_t fw_rb[4] = { 0 };
++	(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, BRCM_CA7_RAM_BASE, fw_rb, sizeof(fw_rb), false);
++	if (fw_rb[0] != resetinstr) {
++		printf("SWEET BCM4361 BOOT: FW verify mismatch got=0x%08x exp=0x%08x\n", fw_rb[0], resetinstr);
++		g_pcie0.err = EIO;
++		goto out;
++	}
++
++	strlcpy(g_pcie0.step, "upload_nvram", sizeof(g_pcie0.step));
++	uint32_t nv_addr = ram_top - 4u - nv_bin_sz;
++	uint32_t hostinfo_addr = nv_addr - 0x8cu;
++	static uint8_t zero128[128];
++	uint32_t host_tag[2] = { 128u, 0xfeedc0deu };
++	g_pcie0.err = bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, hostinfo_addr, zero128, sizeof(zero128), true);
++	if (g_pcie0.err != 0) goto out;
++	g_pcie0.err = bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, nv_addr - 0x0cu, host_tag, sizeof(host_tag), true);
++	if (g_pcie0.err != 0) goto out;
++	g_pcie0.err = bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, nv_addr, (void *)nv_bin_addr, nv_bin_sz, true);
++	if (g_pcie0.err != 0) goto out;
++
++	uint32_t dwords = nv_bin_sz / 4u;
++	uint32_t footer = ((~dwords & 0xffffu) << 16) | (dwords & 0xffffu);
++	uint32_t footer_rb = 0u;
++	g_pcie0.err = bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, ram_top - 4u, &footer, 4u, true);
++	if (g_pcie0.err != 0) goto out;
++	(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, ram_top - 4u, &footer_rb, 4u, false);
++
++	/* Mirror bcmdhd resetinstr write to AXI 0x00000000 (log result either way) */
++	uint32_t rom0_pre = 0u, rom0_post = 0u;
++	(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, 0u, &rom0_pre, 4u, false);
++	(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, 0u, &resetinstr, 4u, true);
++	(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, 0u, &rom0_post, 4u, false);
++
++	printf("SWEET BCM4361 BOOT: ccs=0x%x halt_io=0x%x fw=%uB@0x%x (rb=%08x %08x) nv=%uB@0x%x tok=0x%08x(rb=0x%08x) rst=0x%08x(rom0:%08x->%08x)\n",
++	    ccs_pre, ca7_halt_io, fw_sz, BRCM_CA7_RAM_BASE, fw_rb[0], fw_rb[1],
++	    nv_bin_sz, nv_addr, footer, footer_rb, resetinstr, rom0_pre, rom0_post);
++
++	strlcpy(g_pcie0.step, "unhalt_ca7", sizeof(g_pcie0.step));
++	uint32_t ca7_run_io = bcm_ai_core_reset(conf, bar0_va, BRCM_CA7_WRAP_BASE, 0u, 0u);
++	uint32_t ccs_run = bcm_clkctl_set(bar0_va, BRCM_CCS_FORCEALP | BRCM_CCS_FORCEHT, 0u);
++
++	strlcpy(g_pcie0.step, "poll_shared", sizeof(g_pcie0.step));
++	uint32_t sh_addr = 0u;
++	uint32_t last_top = footer;
++	for (unsigned ms = 0; ms < 2000u; ms += 10u) {
++		uint32_t v = 0u;
++		(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, ram_top - 4u, &v, 4u, false);
++		last_top = v;
++		if (v != 0u && v != 0xffffffffu && v != footer) {
++			sh_addr = v;
++			break;
++		}
++		pcie_sleep_ms(10u);
++	}
++
++	uint32_t wrap_io = pcie_rd(bar0_va + BRCM_BAR0_WRAP_OFF, AI_IOCTRL_OFF);
++	uint32_t wrap_rst = pcie_rd(bar0_va + BRCM_BAR0_WRAP_OFF, AI_RESETCTRL_OFF);
++	uint32_t wrap_st = pcie_rd(bar0_va + BRCM_BAR0_WRAP_OFF, AI_IOSTATUS_OFF);
++
++	if (sh_addr < BRCM_CA7_RAM_BASE || sh_addr + 0x78u > ram_top) {
++		printf("SWEET BCM4361 BOOT: shared timeout! last_top=0x%08x ca7_run=0x%x ccs=0x%x wrap=[io=0x%x st=0x%x rst=0x%x]\n",
++		    last_top, ca7_run_io, ccs_run, wrap_io, wrap_st, wrap_rst);
++		g_pcie0.err = ETIMEDOUT;
++		goto out;
++	}
++
++	uint32_t sh[30] = { 0 };
++	uint32_t ri[19] = { 0 };
++	g_pcie0.err = bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, sh_addr, sh, sizeof(sh), false);
++	if (g_pcie0.err != 0) goto out;
++
++	g_pcie0.shared_addr = sh_addr;
++	g_pcie0.shared_flags = sh[0];
++	g_pcie0.fwid = sh[7];
++	g_pcie0.h2d_mb_ptr = sh[10];
++	g_pcie0.d2h_mb_ptr = sh[11];
++	g_pcie0.rings_info_ptr = sh[12];
++	if (g_pcie0.rings_info_ptr >= BRCM_CA7_RAM_BASE && g_pcie0.rings_info_ptr + sizeof(ri) <= ram_top) {
++		(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, g_pcie0.rings_info_ptr, ri, sizeof(ri), false);
++	}
++
++	g_pcie0.fw_booted = 1;
++	strlcpy(g_pcie0.step, "fw_ready", sizeof(g_pcie0.step));
++	printf("SWEET BCM4361 SHARED @0x%08x: flags=0x%08x(ver=%u) fwid=0x%08x trap=0x%x con=0x%x h2d=0x%x d2h=0x%x rings=0x%x max_sub=%u max_cmpl=%u\n",
++	    sh_addr, sh[0], sh[0] & 0xffu, sh[7], sh[1], sh[5], sh[10], sh[11], sh[12],
++	    ri[13] & 0xffffu, (ri[13] >> 16) & 0xffffu);
++	printf("SWEET BCM4361 RINGS[0..7]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++	    ri[0], ri[1], ri[2], ri[3], ri[4], ri[5], ri[6], ri[7]);
++
++out:
++	if (nv_bin_addr) kmem_free(kernel_map, nv_bin_addr, (vm_size_t)round_page(BRCM_NVRAM_MAX_BYTES));
++	if (nv_txt) kmem_free(kernel_map, (vm_offset_t)nv_txt, (vm_size_t)round_page(nv_txt_sz));
++	if (fw_buf) kmem_free(kernel_map, (vm_offset_t)fw_buf, (vm_size_t)round_page(fw_sz));
++	if (g_pcie0.conf_va) {
++		pcie_wr(g_pcie0.conf_va, BRCM_PCI_BAR0_WIN, BRCM_SI_ENUM_BASE);
++	}
++	sweet_pcie0_update_summary();
+ 	OSMemoryBarrier();
+ 	g_pcie0_busy = 0;
+ 	return g_pcie0.err;
+@@ -876,9 +1274,34 @@
+ 	return EINVAL;
+ }
+ 
++static int
++sysctl_sweet_wifi_boot SYSCTL_HANDLER_ARGS
++{
++(void)oidp; (void)arg1; (void)arg2;
++	int val = g_pcie0.fw_booted, changed = 0;
++	int err = sysctl_io_number(req, val, sizeof(val), &val, &changed);
++	if (err || !changed) {
++		return err;
++	}
++	if (val == 1) {
++		(void)sweet_pcie0_fw_boot();
++		return 0;
++	}
++	return EINVAL;
++}
++
+ SYSCTL_PROC(_kern, OID_AUTO, sweet_wifi_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_sweet_wifi_probe, "I", "S9: write 1 to probe PCIe0 and enumerate BCM4361");
+ 
++SYSCTL_PROC(_kern, OID_AUTO, sweet_wifi_boot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_wifi_boot, "I", "S9: write 1 to load BCM4361 FW+NVRAM and read pciedev_shared");
++
++SYSCTL_STRING(_kern, OID_AUTO, sweet_wifi_fw_path, CTLFLAG_RW | CTLFLAG_LOCKED,
++    g_pcie0.fw_path, sizeof(g_pcie0.fw_path), "S9: path to BCM4361 firmware binary");
++
++SYSCTL_STRING(_kern, OID_AUTO, sweet_wifi_nvram_path, CTLFLAG_RW | CTLFLAG_LOCKED,
++    g_pcie0.nvram_path, sizeof(g_pcie0.nvram_path), "S9: path to BCM4361 NVRAM text");
++
+ SYSCTL_STRING(_kern, OID_AUTO, sweet_wifi_status, CTLFLAG_RD | CTLFLAG_LOCKED,
+     g_pcie0.summary, 0, "S9: last PCIe0 / BCM4361 probe summary");
+ 
