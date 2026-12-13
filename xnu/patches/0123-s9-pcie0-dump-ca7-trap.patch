@@ -1,0 +1,19 @@
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -1426,6 +1426,16 @@
+ 		printf("SWEET BCM4361 DIAG: ca7=[0:%x 4:%x 8:%x c:%x 20:%x 1e0:%x] p2=[20:%x 48:%x 4c:%x] rom=%08x,%08x nz=%u(0x%x=0x%x..0x%x) str='%s'\n",
+ 		    c0, c4, c8, cc, c20, c1e0, p20, p48, p4c, romv[0], romv[1],
+ 		    nz_cnt, nz_first, nz_first_val, nz_last, ascii_hit);
++		if (nz_cnt > 0u && nz_first >= free_start && nz_first + 128u <= ram_top) {
++			uint32_t dump_base = nz_first & ~0xfu;
++			uint32_t td[32] = { 0 };
++			(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, dump_base, td, sizeof(td), false);
++			for (uint32_t r = 0u; r < 32u; r += 8u) {
++				printf("SWEET BCM4361 TRAP@0x%x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++				    dump_base + r * 4u,
++				    td[r], td[r+1], td[r+2], td[r+3], td[r+4], td[r+5], td[r+6], td[r+7]);
++			}
++		}
+ 		g_pcie0.err = ETIMEDOUT;
+ 		goto out;
+ 	}
