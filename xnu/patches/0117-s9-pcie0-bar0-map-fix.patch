@@ -1,0 +1,72 @@
+diff --git a/bsd/dev/sweet_pcie.c b/bsd/dev/sweet_pcie.c
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -256,12 +256,13 @@
+ {
+ 	uint32_t orig_lo = pcie_rd(conf, bar_off);
+ 	*is_64 = ((orig_lo & 0x6u) == 0x4u);
++	uint32_t orig_hi = *is_64 ? pcie_rd(conf, bar_off + 4u) : 0u;
+ 	pcie_wr(conf, bar_off, 0xffffffffu);
+ 	uint32_t mask_lo = pcie_rd(conf, bar_off);
+ 	if (*is_64) {
+ 		pcie_wr(conf, bar_off + 4u, 0xffffffffu);
+ 		(void)pcie_rd(conf, bar_off + 4u);
+-		pcie_wr(conf, bar_off + 4u, 0u);
++		pcie_wr(conf, bar_off + 4u, orig_hi);
+ 	}
+ 	pcie_wr(conf, bar_off, orig_lo);
+ 	if (mask_lo == 0u || mask_lo == 0xffffffffu) {
+@@ -410,7 +411,8 @@
+ {
+ 	static vm_offset_t gcc, parf, phy, dm_core, conf;
+ 	static vm_offset_t g_perst, g_clkreq, g_wake, g_wlan_en, g_host_wake;
+-	static vm_offset_t bars_va;
++	static vm_offset_t bar0_va;
++	static uint32_t mapped_bar0_pa, mapped_bar0_sz;
+ 
+ 	if (!OSCompareAndSwap(0, 1, &g_pcie0_busy)) {
+ 		return EBUSY;
+@@ -434,14 +436,13 @@
+ 		phy = ml_io_map(PCIE0_PHY_PA, PCIE0_PHY_SIZE);
+ 		dm_core = ml_io_map(PCIE0_DM_CORE_PA, PCIE0_DM_CORE_SIZE);
+ 		conf = ml_io_map(PCIE0_CONF_PA, PCIE0_CONF_SIZE);
+-		bars_va = ml_io_map(PCIE0_BARS_PA, PCIE0_BARS_SIZE);
+ 		g_perst = ml_io_map(TLMM_GPIO35_PERST_PA, 0x1000);
+ 		g_clkreq = ml_io_map(TLMM_GPIO36_CLKREQ_PA, 0x1000);
+ 		g_wake = ml_io_map(TLMM_GPIO37_WAKE_PA, 0x1000);
+ 		g_wlan_en = ml_io_map(TLMM_GPIO99_WLAN_EN_PA, 0x1000);
+ 		g_host_wake = ml_io_map(TLMM_GPIO116_HOST_WAKE_PA, 0x1000);
+ 	}
+-	if (!gcc || !parf || !phy || !dm_core || !conf || !bars_va ||
++	if (!gcc || !parf || !phy || !dm_core || !conf ||
+ 	    !g_perst || !g_clkreq || !g_wake || !g_wlan_en || !g_host_wake) {
+ 		g_pcie0.err = ENOMEM;
+ 		goto out;
+@@ -637,10 +638,24 @@
+ 	    r0_cr1, r0_cr2, r1_cr1, r1_cr2,
+ 	    g_pcie0.ep_bar0, bar0_sz, g_pcie0.ep_bar2, bar2_sz);
+ 
+-	/* Step 9: Read BCM4361 ChipCommon + OTP status + AI EROM over assigned BAR0/BAR2. */
+-	strlcpy(g_pcie0.step, "chipcommon", sizeof(g_pcie0.step));
+-	vm_offset_t bar0_va = bars_va + (bar0_pa - PCIE0_BARS_PA);
++	/* Step 9: Map only BAR0 (<= 64 KiB, well within 8 MiB io_submap) and read ChipCommon + EROM. */
++	strlcpy(g_pcie0.step, "map_bar0", sizeof(g_pcie0.step));
+ 	(void)bar2_pa;
++	uint32_t map_sz = (bar0_sz > 0x10000u) ? 0x10000u : (bar0_sz < 0x1000u ? 0x1000u : bar0_sz);
++	if (!bar0_va) {
++		bar0_va = ml_io_map((vm_offset_t)bar0_pa, (vm_size_t)map_sz);
++		mapped_bar0_pa = bar0_pa;
++		mapped_bar0_sz = map_sz;
++	} else if (mapped_bar0_pa != bar0_pa || mapped_bar0_sz < 0x1000u) {
++		g_pcie0.err = EADDRNOTAVAIL;
++		printf("SWEET PCIE0: BAR0 PA changed (0x%08x -> 0x%08x)\n", mapped_bar0_pa, bar0_pa);
++		goto out;
++	}
++	if (!bar0_va) {
++		g_pcie0.err = ENOMEM;
++		goto out;
++	}
++	strlcpy(g_pcie0.step, "chipcommon", sizeof(g_pcie0.step));
+ 	sweet_pcie0_dump_bcm_info(conf, bar0_va);
+ 	strlcpy(g_pcie0.step, "done", sizeof(g_pcie0.step));
+ 
