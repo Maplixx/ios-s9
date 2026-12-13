@@ -1,0 +1,199 @@
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -411,6 +411,10 @@
+ 
+ static uint32_t g_wrap_cfg_reg = BRCM_PCI_BAR0_WIN3;
+ static uint32_t g_wrap_bar0_off = BRCM_BAR0_BPIND_OFF;
++#define BRCM_MAX_WRAPS 4u
++static uint32_t g_ca7_wraps[BRCM_MAX_WRAPS] = { BRCM_CA7_WRAP_BASE };
++static uint32_t g_ca7_nwraps = 1u;
++
+ 
+ static uint32_t
+ bcm_bp_rd32(vm_offset_t conf, vm_offset_t bar0_va, uint32_t axi_addr)
+@@ -459,6 +463,19 @@
+ }
+ 
+ static uint32_t
++bcm_ca7_reset_all(vm_offset_t conf, vm_offset_t bar0_va, uint32_t bits, uint32_t resetbits)
++{
++	uint32_t last_io = 0u;
++	uint32_t n = g_ca7_nwraps ? g_ca7_nwraps : 1u;
++	if (n > BRCM_MAX_WRAPS) n = BRCM_MAX_WRAPS;
++	for (uint32_t i = 0u; i < n; i++) {
++		uint32_t w = g_ca7_wraps[i] ? g_ca7_wraps[i] : BRCM_CA7_WRAP_BASE;
++		last_io = bcm_ai_core_reset(conf, bar0_va, w, bits, resetbits);
++	}
++	return last_io;
++}
++
++static uint32_t
+ bcm_clkctl_set(vm_offset_t bar0_va, uint32_t mask, uint32_t val)
+ {
+ 	vm_offset_t p2 = bar0_va + BRCM_BAR0_PCIE2_OFF;
+@@ -594,6 +611,9 @@
+ 	uint32_t cc_id;
+ 	uint32_t cc_caps;
+ 	uint32_t otp_st;
++	uint32_t ca7_mwrap;
++	uint32_t ca7_swrap;
++	uint32_t pcie2_mwrap;
+ 	uint32_t tcm_size;
+ 	uint32_t tcm_ok;
+ 	int      smmu_cb;
+@@ -669,7 +689,11 @@
+ 		printf("SWEET BCM4361: shadow[0..7]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 		    sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], sh[6], sh[7]);
+ 
+-		/* Scan AI EROM if present (typically 0x18100000) to enumerate cores */
++		/* Scan AI EROM if present (typically 0x18111000) to capture all cores + MWRAP/SWRAP */
++		uint32_t ca7_mwraps[BRCM_MAX_WRAPS] = { 0 };
++		uint32_t ca7_swraps[BRCM_MAX_WRAPS] = { 0 };
++		uint32_t n_ca7_m = 0u, n_ca7_s = 0u;
++		uint32_t pcie2_mwrap = 0u, d11_mwrap = 0u;
+ 		if (bus == 1u && cc_eromp >= 0x18000000u && cc_eromp < 0x19000000u) {
+ 			uint32_t erom_page = cc_eromp & ~0xfffu;
+ 			uint32_t off = (cc_eromp & 0xfffu) / 4u;
+@@ -702,10 +726,21 @@
+ 					uint32_t wb = pcie_rd(bar0_va, off * 4u);
+ 					off++;
+ 					cur_rev = (wb >> 24) & 0xffu;
+-				} else if ((w & 0x7u) == 0x5u && printed < 32) {
++				} else if ((w & 0x7u) == 0x5u) {
+ 					uint32_t addr = w & ~0xfffu;
+ 					uint32_t tp = (w >> 6) & 0x3u;
+-					if (tp == 0u || tp == 2u) {
++					if (cur_cid == 0x83eu && addr != 0u) {
++						if (tp == 3u && n_ca7_m < BRCM_MAX_WRAPS) {
++							ca7_mwraps[n_ca7_m++] = addr;
++						} else if (tp == 2u && n_ca7_s < BRCM_MAX_WRAPS) {
++							ca7_swraps[n_ca7_s++] = addr;
++						}
++					} else if (cur_cid == 0x83cu && tp == 3u && pcie2_mwrap == 0u && addr != 0u) {
++						pcie2_mwrap = addr;
++					} else if (cur_cid == 0x812u && tp == 3u && d11_mwrap == 0u && addr != 0u) {
++						d11_mwrap = addr;
++					}
++					if (printed < 64) {
+ 						printf("SWEET BCM4361 EROM: mfg=0x%03x cid=0x%03x rev=%u type=%u base=0x%08x\n",
+ 						    cur_mfg, cur_cid, cur_rev, tp, addr);
+ 						printed++;
+@@ -714,6 +749,22 @@
+ 			}
+ 			pcie_wr(conf, BRCM_PCI_BAR0_WIN, BRCM_SI_ENUM_BASE);
+ 		}
++		g_pcie0.ca7_mwrap = n_ca7_m ? ca7_mwraps[0] : 0u;
++		g_pcie0.ca7_swrap = n_ca7_s ? ca7_swraps[0] : BRCM_CA7_WRAP_BASE;
++		g_pcie0.pcie2_mwrap = pcie2_mwrap ? pcie2_mwrap : 0x18103000u;
++		/* Match ai_scan + ai_core_reset: secondary wrappers (wrapba3/wrapba2) then primary wrapba last */
++		g_ca7_nwraps = 0u;
++		if (n_ca7_m > 0u) {
++			for (uint32_t i = n_ca7_m; i > 0u; i--) {
++				g_ca7_wraps[g_ca7_nwraps++] = ca7_mwraps[i - 1u];
++			}
++		} else if (n_ca7_s > 0u) {
++			for (uint32_t i = n_ca7_s; i > 0u; i--) {
++				g_ca7_wraps[g_ca7_nwraps++] = ca7_swraps[i - 1u];
++			}
++		} else {
++			g_ca7_wraps[g_ca7_nwraps++] = BRCM_CA7_WRAP_BASE;
++		}
+ 	}
+ 
+ 	/* Probe ARM CA7 (0x83e) TCM bank sizes, wrapper state, PCIE2, and BAR2 TCM R/W */
+@@ -753,26 +804,36 @@
+ 	}
+ 	for (unsigned r = 0; r < 4; r++) pcie_wr(conf, wregs[r], worig[r]);
+ 
+-	/* Check PMU (0x18012000), D11 wrap (0x18108000), CA7 wrap (0x18109000), PCIE2 wrap (0x1810a000) via 0x74 (@ +0x4000) */
++	/* Check PMU (0x18012000), PCIE2/CA7 MWRAP & SWRAP pages, and scan 0x18100..0x1810f via 0x74 (@ +0x4000) */
+ 	uint32_t pmu_ctl = bcm_bp_rd32(conf, bar0_va, BRCM_PMU_CORE_BASE + 0x600u);
+ 	uint32_t pmu_cap = bcm_bp_rd32(conf, bar0_va, BRCM_PMU_CORE_BASE + 0x604u);
+ 	uint32_t pmu_st  = bcm_bp_rd32(conf, bar0_va, BRCM_PMU_CORE_BASE + 0x608u);
+-	uint32_t w_d11_io  = bcm_bp_rd32(conf, bar0_va, BRCM_D11_WRAP_BASE + AI_IOCTRL_OFF);
+-	uint32_t w_pcie_io = bcm_bp_rd32(conf, bar0_va, BRCM_PCIE2_WRAP_BASE + AI_IOCTRL_OFF);
+-	uint32_t w_ca7_io  = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_WRAP_BASE + AI_IOCTRL_OFF);
+-	uint32_t w_ca7_st  = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_WRAP_BASE + AI_IOSTATUS_OFF);
+-	uint32_t w_ca7_rst = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_WRAP_BASE + AI_RESETCTRL_OFF);
+-	uint32_t w_ca7_rs  = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_WRAP_BASE + AI_RESETSTATUS_OFF);
+-	uint32_t w_ca7_e00 = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_WRAP_BASE + 0xe00u);
+-	uint32_t w_ca7_f98 = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_WRAP_BASE + 0xf98u);
+-	printf("SWEET BCM4361 BP74: pmu=[ctl=0x%x cap=0x%x st=0x%x] wrap_io=[d11=0x%x pcie2=0x%x ca7=0x%x] ca7=[st=0x%x rst=0x%x rs=0x%x e00=0x%x f98=0x%x]\n",
+-	    pmu_ctl, pmu_cap, pmu_st, w_d11_io, w_pcie_io, w_ca7_io, w_ca7_st, w_ca7_rst, w_ca7_rs, w_ca7_e00, w_ca7_f98);
++	uint32_t ca7_w_primary = g_ca7_wraps[g_ca7_nwraps - 1u];
++	uint32_t p2_m_io = bcm_bp_rd32(conf, bar0_va, g_pcie0.pcie2_mwrap + AI_IOCTRL_OFF);
++	uint32_t p2_m_st = bcm_bp_rd32(conf, bar0_va, g_pcie0.pcie2_mwrap + AI_IOSTATUS_OFF);
++	uint32_t ca7_m_io  = bcm_bp_rd32(conf, bar0_va, ca7_w_primary + AI_IOCTRL_OFF);
++	uint32_t ca7_m_st  = bcm_bp_rd32(conf, bar0_va, ca7_w_primary + AI_IOSTATUS_OFF);
++	uint32_t ca7_m_rst = bcm_bp_rd32(conf, bar0_va, ca7_w_primary + AI_RESETCTRL_OFF);
++	uint32_t ca7_m_rs  = bcm_bp_rd32(conf, bar0_va, ca7_w_primary + AI_RESETSTATUS_OFF);
++	uint32_t ca7_s_io  = bcm_bp_rd32(conf, bar0_va, g_pcie0.ca7_swrap + AI_IOCTRL_OFF);
++	uint32_t w_408[16];
++	for (uint32_t p = 0u; p < 16u; p++) {
++		w_408[p] = bcm_bp_rd32(conf, bar0_va, 0x18100000u + (p << 12) + AI_IOCTRL_OFF);
++	}
++	printf("SWEET BCM4361 BP74: pmu=[%x %x %x] p2m@0x%x=[io=%x st=%x] ca7w(n=%u pri=0x%x sw=0x%x): pri=[io=%x st=%x rst=%x rs=%x] sw_io=%x\n",
++	    pmu_ctl, pmu_cap, pmu_st, g_pcie0.pcie2_mwrap, p2_m_io, p2_m_st,
++	    g_ca7_nwraps, ca7_w_primary, g_pcie0.ca7_swrap,
++	    ca7_m_io, ca7_m_st, ca7_m_rst, ca7_m_rs, ca7_s_io);
++	printf("SWEET BCM4361 W408[0..f]: %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x\n",
++	    w_408[0], w_408[1], w_408[2], w_408[3], w_408[4], w_408[5], w_408[6], w_408[7],
++	    w_408[8], w_408[9], w_408[10], w_408[11], w_408[12], w_408[13], w_408[14], w_408[15]);
+ 
+-	/* Auto-select live wrapper window: prefer 0x74 (+0x4000) if 0x70 (+0x1000) reads 0 on PCIE2/CA7 wrappers */
++	/* Select 0x74 (+0x4000) if it reads wrappers properly; fallback to 0x70 (+0x1000) only if needed */
+ 	g_wrap_cfg_reg = BRCM_PCI_BAR0_WIN3;
+ 	g_wrap_bar0_off = BRCM_BAR0_BPIND_OFF;
+-	if (w_ca7_io == 0u && w_pcie_io == 0u) {
+-		pcie_wr(conf, BRCM_PCI_BAR0_WIN2, BRCM_PCIE2_WRAP_BASE);
++	if (ca7_m_io == 0u && p2_m_io == 0u) {
++		pcie_wr(conf, BRCM_PCI_BAR0_WIN2, g_pcie0.pcie2_mwrap);
++		(void)pcie_rd(conf, BRCM_PCI_BAR0_WIN2);
+ 		uint32_t p2_w1 = pcie_rd(bar0_va + BRCM_BAR0_WRAP_OFF, AI_IOCTRL_OFF);
+ 		if (p2_w1 != 0u) {
+ 			g_wrap_cfg_reg = BRCM_PCI_BAR0_WIN2;
+@@ -782,7 +843,7 @@
+ 
+ 	vm_offset_t wrap_va = bar0_va + g_wrap_bar0_off;
+ 	uint32_t win70_orig = worig[2];
+-	pcie_wr(conf, g_wrap_cfg_reg, BRCM_CA7_WRAP_BASE);
++	pcie_wr(conf, g_wrap_cfg_reg, ca7_w_primary);
+ 	uint32_t win70_set = pcie_rd(conf, g_wrap_cfg_reg);
+ 	uint32_t w_ioctrl = pcie_rd(wrap_va, AI_IOCTRL_OFF);
+ 	uint32_t w_iost = pcie_rd(wrap_va, AI_IOSTATUS_OFF);
+@@ -807,7 +868,7 @@
+ 		uint32_t win2_set = pcie_rd(conf, BRCM_PCI_BAR1_WIN);
+ 		uint32_t rom0 = pcie_rd(bar2_va, 0x000000u);
+ 		uint32_t rom1 = pcie_rd(bar2_va, 0x000004u);
+-		uint32_t post_io = bcm_ai_core_reset(conf, bar0_va, BRCM_CA7_WRAP_BASE, SICF_CPUHALT, SICF_CPUHALT);
++		uint32_t post_io = bcm_ca7_reset_all(conf, bar0_va, SICF_CPUHALT, SICF_CPUHALT);
+ 		uint32_t tcm_top_off = BRCM_CA7_RAM_BASE + tcm_sz - 4u;
+ 		uint32_t tcm0 = pcie_rd(bar2_va, BRCM_CA7_RAM_BASE);
+ 		uint32_t top_orig = pcie_rd(bar2_va, tcm_top_off);
+@@ -1227,7 +1288,7 @@
+ 	strlcpy(g_pcie0.step, "halt_ca7", sizeof(g_pcie0.step));
+ 	uint32_t ccs_pre = bcm_clkctl_set(bar0_va, BRCM_CCS_FORCEALP | BRCM_CCS_FORCEHT,
+ 	    BRCM_CCS_FORCEALP | BRCM_CCS_FORCEHT);
+-	uint32_t ca7_halt_io = bcm_ai_core_reset(conf, bar0_va, BRCM_CA7_WRAP_BASE, SICF_CPUHALT, SICF_CPUHALT);
++	uint32_t ca7_halt_io = bcm_ca7_reset_all(conf, bar0_va, SICF_CPUHALT, SICF_CPUHALT);
+ 
+ 	strlcpy(g_pcie0.step, "upload_fw", sizeof(g_pcie0.step));
+ 	uint32_t resetinstr = 0u;
+@@ -1274,7 +1335,7 @@
+ 	    nv_bin_sz, nv_addr, footer, footer_rb, resetinstr, rom0_pre, rom0_post);
+ 
+ 	strlcpy(g_pcie0.step, "unhalt_ca7", sizeof(g_pcie0.step));
+-	uint32_t ca7_run_io = bcm_ai_core_reset(conf, bar0_va, BRCM_CA7_WRAP_BASE, 0u, 0u);
++	uint32_t ca7_run_io = bcm_ca7_reset_all(conf, bar0_va, 0u, 0u);
+ 	uint32_t ccs_run = bcm_clkctl_set(bar0_va, BRCM_CCS_FORCEALP | BRCM_CCS_FORCEHT, 0u);
+ 
+ 	strlcpy(g_pcie0.step, "poll_shared", sizeof(g_pcie0.step));
+@@ -1291,7 +1352,7 @@
+ 		pcie_sleep_ms(10u);
+ 	}
+ 
+-	pcie_wr(conf, g_wrap_cfg_reg, BRCM_CA7_WRAP_BASE);
++	pcie_wr(conf, g_wrap_cfg_reg, g_ca7_wraps[(g_ca7_nwraps ? g_ca7_nwraps : 1u) - 1u]);
+ 	uint32_t wrap_io = pcie_rd(bar0_va + g_wrap_bar0_off, AI_IOCTRL_OFF);
+ 	uint32_t wrap_rst = pcie_rd(bar0_va + g_wrap_bar0_off, AI_RESETCTRL_OFF);
+ 	uint32_t wrap_st = pcie_rd(bar0_va + g_wrap_bar0_off, AI_IOSTATUS_OFF);
