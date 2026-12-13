@@ -272,6 +272,9 @@ struct image {
 	GLenum to, internal, format, type;
 	uint32_t plane, seed;
 	GLsizei width, height;
+	bool priv_valid;
+	GLenum priv_to, priv_internal, priv_format, priv_type;
+	GLsizei priv_width, priv_height;
 };
 
 struct eagl {
@@ -715,16 +718,31 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 		dst->index = idx;
 		dst->state = 1;
 		image = &e->images[idx];
+		memset(image, 0, sizeof(*image));
+		image->texture = texture;
+		image->surface = (IOSurfaceRef)CFRetain(surface);
+		return image;
 	} else {
+		bool priv_valid = image->priv_valid && !image->shared;
+		GLenum priv_to = image->priv_to, priv_internal = image->priv_internal;
+		GLenum priv_format = image->priv_format, priv_type = image->priv_type;
+		GLsizei priv_width = image->priv_width, priv_height = image->priv_height;
 		if (image->mirror != 0) {
 			mirror_cache_put(e, IOSurfaceGetID(image->surface), image->width, image->height, image->mirror);
 		}
 		CFRelease(image->surface);
+		memset(image, 0, sizeof(*image));
+		image->texture = texture;
+		image->surface = (IOSurfaceRef)CFRetain(surface);
+		image->priv_valid = priv_valid;
+		image->priv_to = priv_to;
+		image->priv_internal = priv_internal;
+		image->priv_format = priv_format;
+		image->priv_type = priv_type;
+		image->priv_width = priv_width;
+		image->priv_height = priv_height;
+		return image;
 	}
-	memset(image, 0, sizeof(*image));
-	image->texture = texture;
-	image->surface = (IOSurfaceRef)CFRetain(surface);
-	return image;
 }
 
 static void
@@ -844,6 +862,7 @@ surface_shared(struct eagl *e, struct image *image)
 		return false;
 	}
 	image->shared = true;
+	image->priv_valid = false;
 	e->shared++;
 	return true;
 }
@@ -1058,9 +1077,22 @@ blit_texture(struct eagl *e, GLuint src, GLuint dst, GLsizei w, GLsizei h, bool 
 static void
 mirror_to_texture(struct eagl *e, struct image *image)
 {
+	GLenum want_internal = internal_format(image->internal, image->format);
+
 	(void)e;
-	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format),
-	    image->width, image->height, 0, image->format, image->type, NULL);
+	if (!image->priv_valid || image->priv_to != image->to || image->priv_internal != want_internal ||
+	    image->priv_format != image->format || image->priv_type != image->type ||
+	    image->priv_width != image->width || image->priv_height != image->height) {
+		glTexImage2D(image->to, 0, (GLint)want_internal,
+		    image->width, image->height, 0, image->format, image->type, NULL);
+		image->priv_valid = true;
+		image->priv_to = image->to;
+		image->priv_internal = want_internal;
+		image->priv_format = image->format;
+		image->priv_type = image->type;
+		image->priv_width = image->width;
+		image->priv_height = image->height;
+	}
 	image->need_mirror_blit = true;
 	image->seed = safe_surface_seed(image->surface);
 }
@@ -3784,6 +3816,9 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	}
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		if (level == 0 && e->bound[e->unit] != 0) {
+			image_forget(e, e->bound[e->unit]);
+		}
 		group_forget(e, e->bound[e->unit]);
 	}
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
@@ -4384,6 +4419,19 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 		}
 		eagl_leave(e, 0x970);
 		return NO;
+	}
+	if (target == GL_TEXTURE_2D && texture != 0 && (image = image_of(e, (GLuint)texture)) != NULL &&
+	    !image->target && image->shared && image->to == (GLenum)target &&
+	    image->internal == (GLenum)internal && image->format == (GLenum)format &&
+	    image->type == (GLenum)type && image->plane == plane && image->invert == invert &&
+	    image->width == width && image->height == height &&
+	    (image->surface == surface || (IOSurfaceGetID(surface) != 0 && IOSurfaceGetID(image->surface) == IOSurfaceGetID(surface)))) {
+		if (image->surface != surface) {
+			CFRelease(image->surface);
+			image->surface = (IOSurfaceRef)CFRetain(surface);
+		}
+		eagl_leave(e, 0x970);
+		return YES;
 	}
 	if (target != GL_TEXTURE_2D || texture == 0 || (image = image_new(e, (GLuint)texture, surface)) == NULL) {
 		say("hakios-gl: -texImageIOSurface: target %#lx, texture %d: not done\n", target, texture);
