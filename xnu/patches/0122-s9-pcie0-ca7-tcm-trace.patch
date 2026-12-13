@@ -1,0 +1,84 @@
+--- a/bsd/dev/sweet_pcie.c
++++ b/bsd/dev/sweet_pcie.c
+@@ -1334,6 +1334,19 @@
+ 	    ccs_pre, ca7_halt_io, fw_sz, BRCM_CA7_RAM_BASE, fw_rb[0], fw_rb[1],
+ 	    nv_bin_sz, nv_addr, footer, footer_rb, resetinstr, rom0_pre, rom0_post);
+ 
++	/* Zero free TCM between FW end and hostinfo so any CA7 BSS/stack/console writes are unambiguous */
++	uint32_t free_start = (BRCM_CA7_RAM_BASE + fw_aligned + 3u) & ~3u;
++	uint32_t free_end = hostinfo_addr & ~3u;
++	{
++		static uint8_t zero4k[4096];
++		for (uint32_t a = free_start; a < free_end; ) {
++			uint32_t c = free_end - a;
++			if (c > (uint32_t)sizeof(zero4k)) c = (uint32_t)sizeof(zero4k);
++			(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, a, zero4k, c, true);
++			a += c;
++		}
++	}
++
+ 	strlcpy(g_pcie0.step, "unhalt_ca7", sizeof(g_pcie0.step));
+ 	uint32_t ca7_run_io = bcm_ca7_reset_all(conf, bar0_va, 0u, 0u);
+ 	uint32_t ccs_run = bcm_clkctl_set(bar0_va, BRCM_CCS_FORCEALP | BRCM_CCS_FORCEHT, 0u);
+@@ -1358,8 +1371,61 @@
+ 	uint32_t wrap_st = pcie_rd(bar0_va + g_wrap_bar0_off, AI_IOSTATUS_OFF);
+ 
+ 	if (sh_addr < BRCM_CA7_RAM_BASE || sh_addr + 0x78u > ram_top) {
++		uint32_t c0 = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_CORE_BASE + 0x00u);
++		uint32_t c4 = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_CORE_BASE + 0x04u);
++		uint32_t c8 = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_CORE_BASE + 0x08u);
++		uint32_t cc = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_CORE_BASE + 0x0cu);
++		uint32_t c20 = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_CORE_BASE + 0x20u);
++		uint32_t c1e0 = bcm_bp_rd32(conf, bar0_va, BRCM_CA7_CORE_BASE + 0x1e0u);
++		uint32_t p20 = bcm_bp_rd32(conf, bar0_va, BRCM_PCIE2_CORE_BASE + 0x20u);
++		uint32_t p48 = bcm_bp_rd32(conf, bar0_va, BRCM_PCIE2_CORE_BASE + 0x48u);
++		uint32_t p4c = bcm_bp_rd32(conf, bar0_va, BRCM_PCIE2_CORE_BASE + 0x4cu);
++		uint32_t romv[4] = { 0 };
++		(void)bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, 0u, romv, sizeof(romv), false);
++		uint32_t nz_cnt = 0u, nz_first = 0u, nz_first_val = 0u, nz_last = 0u;
++		static uint32_t scan_buf[1024];
++		char ascii_hit[80];
++		ascii_hit[0] = '\0';
++		uint32_t hit_len = 0u;
++		for (uint32_t a = free_start; a < free_end; ) {
++			uint32_t c = free_end - a;
++			if (c > (uint32_t)sizeof(scan_buf)) c = (uint32_t)sizeof(scan_buf);
++			if (bcm_bar2_rw(conf, bar2_va, bar2_sz, &win_cache, a, scan_buf, c, false) != 0) break;
++			uint32_t nw = c / 4u;
++			for (uint32_t i = 0u; i < nw; i++) {
++				if (scan_buf[i] != 0u) {
++					if (nz_cnt == 0u) { nz_first = a + i * 4u; nz_first_val = scan_buf[i]; }
++					nz_last = a + i * 4u;
++					nz_cnt++;
++				}
++			}
++			if (hit_len == 0u) {
++				const uint8_t *bp = (const uint8_t *)scan_buf;
++				uint32_t run = 0u;
++				for (uint32_t j = 0u; j < c; j++) {
++					uint8_t ch = bp[j];
++					if (ch >= 0x20u && ch < 0x7fu) {
++						if (run < sizeof(ascii_hit) - 1u) ascii_hit[run] = (char)ch;
++						run++;
++					} else {
++						if (run >= 12u) {
++							uint32_t cl = run < sizeof(ascii_hit) - 1u ? run : (uint32_t)(sizeof(ascii_hit) - 1u);
++							ascii_hit[cl] = '\0';
++							hit_len = cl;
++							break;
++						}
++						run = 0u;
++					}
++				}
++				if (hit_len == 0u) ascii_hit[0] = '\0';
++			}
++			a += c;
++		}
+ 		printf("SWEET BCM4361 BOOT: shared timeout! last_top=0x%08x ca7_run=0x%x ccs=0x%x wrap=[io=0x%x st=0x%x rst=0x%x]\n",
+ 		    last_top, ca7_run_io, ccs_run, wrap_io, wrap_st, wrap_rst);
++		printf("SWEET BCM4361 DIAG: ca7=[0:%x 4:%x 8:%x c:%x 20:%x 1e0:%x] p2=[20:%x 48:%x 4c:%x] rom=%08x,%08x nz=%u(0x%x=0x%x..0x%x) str='%s'\n",
++		    c0, c4, c8, cc, c20, c1e0, p20, p48, p4c, romv[0], romv[1],
++		    nz_cnt, nz_first, nz_first_val, nz_last, ascii_hit);
+ 		g_pcie0.err = ETIMEDOUT;
+ 		goto out;
+ 	}
