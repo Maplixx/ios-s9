@@ -246,7 +246,7 @@ now_us(void)
 #define SLOTS           0x440           /* entries of the table: more than Darwin's has (checked below) */
 
 /* (a vibrant layer inside a group: see group_draw_begin()) */
-#define GROUP_TEXTURES  8192
+#define GROUP_TEXTURES  65536
 enum { GROUP_NONE, GROUP_FRESH, GROUP_VIBRANT };
 struct group_texture {
 	uint8_t state;                  /* GROUP_FRESH: cleared, nothing drawn in it since; GROUP_VIBRANT: a vibrant layer's coverage */
@@ -279,8 +279,14 @@ struct eagl {
 	id object;                      /* the EAGLContext */
 	struct hakios_gl *gl;
 	unsigned long api;
-	struct image images[256];
-	unsigned image_count;
+	struct image *images;
+	unsigned image_count, image_cap;
+	struct image_slot {
+		GLuint texture;
+		uint32_t index;
+		uint8_t state;          /* 0 = empty, 1 = occupied, 2 = tombstone */
+	} *image_map;
+	unsigned image_map_cap, image_map_used;
 	struct {
 		uint32_t surface_id;
 		GLsizei width, height;
@@ -304,6 +310,7 @@ struct eagl {
 	GLfloat unclear_colour[4];
 	GLboolean unclear_boxed;
 	struct group_texture *groups;   /* CoreAnimation's textures: which are groups with a vibrant layer in them (group_draw_begin()) */
+	unsigned group_cap;
 	GLuint group_cover, group_over, group_flat;     /* ... and our programs for them */
 	bool group_failed;
 	GLint group_cover_matrix, group_cover_texmat, group_over_matrix, group_over_texmat, group_over_colours;
@@ -555,15 +562,63 @@ summary(struct eagl *e)
 
 /* ---- IOSurfaces ----------------------------------------------------------------------------------- */
 
+static inline unsigned
+image_hash(GLuint texture)
+{
+	return (texture * 0x9e3779b1u) ^ (texture >> 16);
+}
+
+static struct image_slot *
+image_map_find(struct eagl *e, GLuint texture)
+{
+	if (texture == 0 || e->image_map == NULL || e->image_map_cap == 0) {
+		return NULL;
+	}
+	unsigned mask = e->image_map_cap - 1;
+	unsigned slot = image_hash(texture) & mask;
+	for (unsigned step = 0; step < e->image_map_cap; step++) {
+		struct image_slot *entry = &e->image_map[slot];
+		if (entry->state == 0) {
+			return NULL;
+		}
+		if (entry->state == 1 && entry->texture == texture) {
+			return entry;
+		}
+		slot = (slot + 1) & mask;
+	}
+	return NULL;
+}
+
+static bool
+image_rehash(struct eagl *e, unsigned new_cap)
+{
+	struct image_slot *map = calloc(new_cap, sizeof(*map));
+	if (map == NULL) {
+		return false;
+	}
+	unsigned mask = new_cap - 1;
+	for (unsigned i = 0; i < e->image_count; i++) {
+		GLuint tex = e->images[i].texture;
+		unsigned slot = image_hash(tex) & mask;
+		while (map[slot].state == 1) {
+			slot = (slot + 1) & mask;
+		}
+		map[slot].texture = tex;
+		map[slot].index = i;
+		map[slot].state = 1;
+	}
+	free(e->image_map);
+	e->image_map = map;
+	e->image_map_cap = new_cap;
+	e->image_map_used = e->image_count;
+	return true;
+}
+
 static struct image *
 image_of(struct eagl *e, GLuint texture)
 {
-	for (unsigned i = 0; i < e->image_count; i++) {
-		if (e->images[i].texture == texture) {
-			return &e->images[i];
-		}
-	}
-	return NULL;
+	struct image_slot *entry = image_map_find(e, texture);
+	return entry != NULL ? &e->images[entry->index] : NULL;
 }
 
 static GLuint
@@ -617,14 +672,49 @@ mirror_cache_put(struct eagl *e, uint32_t sid, GLsizei w, GLsizei h, GLuint tex)
 static struct image *
 image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 {
-	struct image *image = image_of(e, texture);
+	struct image *image;
 
+	if (texture == 0) {
+		return NULL;
+	}
+	image = image_of(e, texture);
 	if (image == NULL) {
-		if (e->image_count == sizeof(e->images) / sizeof(e->images[0])) {
-			say("hakios-gl: more textures with IOSurfaces than there is room for\n");
-			return NULL;
+		if (e->image_count == e->image_cap) {
+			unsigned new_cap = e->image_cap != 0 ? e->image_cap * 2 : 512;
+			struct image *grown = realloc(e->images, new_cap * sizeof(*grown));
+			if (grown == NULL) {
+				say("hakios-gl: out of memory for IOSurface textures (%u)\n", new_cap);
+				return NULL;
+			}
+			e->images = grown;
+			e->image_cap = new_cap;
 		}
-		image = &e->images[e->image_count++];
+		if (e->image_map == NULL || (e->image_map_used + 1) * 2 > e->image_map_cap) {
+			unsigned new_mcap = e->image_map_cap != 0 ?
+			    ((e->image_count + 1) * 4 > e->image_map_cap ? e->image_map_cap * 2 : e->image_map_cap) : 1024;
+			if (!image_rehash(e, new_mcap)) {
+				say("hakios-gl: out of memory for IOSurface texture map (%u)\n", new_mcap);
+				return NULL;
+			}
+		}
+		unsigned idx = e->image_count++;
+		unsigned mask = e->image_map_cap - 1;
+		unsigned slot = image_hash(texture) & mask;
+		struct image_slot *tomb = NULL;
+		while (e->image_map[slot].state != 0) {
+			if (e->image_map[slot].state == 2 && tomb == NULL) {
+				tomb = &e->image_map[slot];
+			}
+			slot = (slot + 1) & mask;
+		}
+		struct image_slot *dst = tomb != NULL ? tomb : &e->image_map[slot];
+		if (dst->state == 0) {
+			e->image_map_used++;
+		}
+		dst->texture = texture;
+		dst->index = idx;
+		dst->state = 1;
+		image = &e->images[idx];
 	} else {
 		if (image->mirror != 0) {
 			mirror_cache_put(e, IOSurfaceGetID(image->surface), image->width, image->height, image->mirror);
@@ -640,14 +730,28 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 static void
 image_forget(struct eagl *e, GLuint texture)
 {
-	struct image *image = image_of(e, texture);
+	struct image_slot *slot = image_map_find(e, texture);
 
-	if (image != NULL) {
+	if (slot != NULL) {
+		unsigned idx = slot->index;
+		struct image *image = &e->images[idx];
+		unsigned last;
+
 		if (image->mirror != 0) {
 			mirror_cache_put(e, IOSurfaceGetID(image->surface), image->width, image->height, image->mirror);
 		}
 		CFRelease(image->surface);
-		*image = e->images[--e->image_count];
+		slot->state = 2;
+		slot->texture = 0;
+		last = --e->image_count;
+		if (idx != last) {
+			struct image_slot *moved;
+			e->images[idx] = e->images[last];
+			moved = image_map_find(e, e->images[idx].texture);
+			if (moved != NULL) {
+				moved->index = idx;
+			}
+		}
 	}
 }
 
@@ -2909,8 +3013,18 @@ group_of(struct eagl *e, GLuint texture)
 	if (!group_vibrant_on || texture == 0 || texture >= GROUP_TEXTURES || image_of(e, texture) != NULL) {
 		return NULL;
 	}
-	if (e->groups == NULL && (e->groups = calloc(GROUP_TEXTURES, sizeof(*e->groups))) == NULL) {
-		return NULL;
+	if (texture >= e->group_cap) {
+		unsigned new_cap = e->group_cap != 0 ? e->group_cap : 8192;
+		while (new_cap <= texture) {
+			new_cap *= 2;
+		}
+		struct group_texture *grown = realloc(e->groups, new_cap * sizeof(*grown));
+		if (grown == NULL) {
+			return NULL;
+		}
+		memset(grown + e->group_cap, 0, (new_cap - e->group_cap) * sizeof(*grown));
+		e->groups = grown;
+		e->group_cap = new_cap;
 	}
 	return &e->groups[texture];
 }
@@ -3016,7 +3130,7 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 static void
 group_forget(struct eagl *e, GLuint texture)
 {
-	struct group_texture *g = e->groups != NULL && texture < GROUP_TEXTURES ? &e->groups[texture] : NULL;
+	struct group_texture *g = e->groups != NULL && texture < e->group_cap ? &e->groups[texture] : NULL;
 
 	if (g != NULL) {
 		g->state = GROUP_NONE;
@@ -3027,7 +3141,7 @@ group_forget(struct eagl *e, GLuint texture)
 static void
 group_read(struct eagl *e, GLuint texture)
 {
-	struct group_texture *g = e->groups != NULL && texture != 0 && texture < GROUP_TEXTURES ? &e->groups[texture] : NULL;
+	struct group_texture *g = e->groups != NULL && texture != 0 && texture < e->group_cap ? &e->groups[texture] : NULL;
 
 	if (g != NULL && g->state == GROUP_VIBRANT) {
 		group_flatten(e, texture, g);
@@ -4273,6 +4387,7 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 	}
 	if (target != GL_TEXTURE_2D || texture == 0 || (image = image_new(e, (GLuint)texture, surface)) == NULL) {
 		say("hakios-gl: -texImageIOSurface: target %#lx, texture %d: not done\n", target, texture);
+		eagl_leave(e, 0x970);
 		return NO;
 	}
 	image->to = (GLenum)target;
@@ -4327,6 +4442,7 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 		say("hakios-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s' (bpe=%zu planes=%zu): not done\n", target, texture,
 		    (const char *)&(uint32_t){ __builtin_bswap32(pixels) },
 		    IOSurfaceGetBytesPerElement(surface), IOSurfaceGetPlaneCount(surface));
+		eagl_leave(e, 0);
 		return NO;
 	}
 	image->target = true;
@@ -4396,6 +4512,14 @@ my_dealloc(id self, SEL selector)
 			hakios_gl_make_current(NULL);
 			current = NULL;
 		}
+		for (unsigned i = 0; i < e->image_count; i++) {
+			if (e->images[i].surface != NULL) {
+				CFRelease(e->images[i].surface);
+			}
+		}
+		free(e->images);
+		free(e->image_map);
+		free(e->groups);
 		hakios_gl_destroy(e->gl);
 		free(e);
 	}
